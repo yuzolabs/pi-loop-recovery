@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   type Api,
   type AssistantMessage,
@@ -26,15 +25,6 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const loopPoliceEntryPath = path.join(
-  repoRoot,
-  "node_modules",
-  "pi-loop-police",
-  "extensions",
-  "index.ts",
-);
 
 const ZERO_USAGE: Usage = {
   input: 10,
@@ -114,6 +104,26 @@ export type ScriptedTurn =
       delayMs?: number;
     }
   | {
+      kind: "numbered-line-thinking-loop";
+      cleanPrefix?: string;
+      startLine?: number;
+      repeats?: number;
+      delayMs?: number;
+    }
+  | {
+      kind: "write-argument-loop";
+      path?: string;
+      repeats?: number;
+      delayMs?: number;
+      toolCallId?: string;
+    }
+  | {
+      kind: "truncated-length-write";
+      path?: string;
+      content?: string;
+      toolCallId?: string;
+    }
+  | {
       kind: "text";
       text: string;
       thinking?: string;
@@ -145,7 +155,6 @@ export interface ScriptedTurnInput {
 }
 
 export interface PiSessionHarnessOptions {
-  loadLoopPolice?: boolean;
   extensionFactories?: ExtensionFactory[];
   additionalExtensionPaths?: string[];
   models?: MockModelConfig[];
@@ -298,6 +307,24 @@ function createScriptedStream(
       return;
     }
 
+    if (turn.kind === "numbered-line-thinking-loop") {
+      const startLine = turn.startLine ?? 235;
+      const repeats = turn.repeats ?? 60;
+      const chunks: string[] = [];
+      for (let i = 0; i < repeats; i += 1) {
+        const n1 = startLine + i * 2;
+        const n2 = n1 + 1;
+        chunks.push(`    ${n1} │   await second.stop();\n`);
+        chunks.push(`    ${n2} │   console.log("form fill and file upload: ok");\n`);
+      }
+      const completed = await emitThinkingChunks(turn.cleanPrefix ?? "", chunks, turn.delayMs ?? 2);
+      if (!completed) return;
+      const doneMessage: AssistantMessage = { ...partial, stopReason: "stop" };
+      stream.push({ type: "done", reason: "stop", message: doneMessage });
+      stream.end(doneMessage);
+      return;
+    }
+
     if (turn.kind === "semantic-loop") {
       const paragraphs = turn.paragraphs ?? [
         "First, let us re-read the exact configuration parser implementation to check how defaults are merged with overrides.\n\n",
@@ -342,6 +369,68 @@ function createScriptedStream(
       const doneMessage: AssistantMessage = { ...partial, stopReason: "stop" };
       stream.push({ type: "done", reason: "stop", message: doneMessage });
       stream.end(doneMessage);
+      return;
+    }
+
+    if (turn.kind === "write-argument-loop") {
+      const targetPath = turn.path ?? "src/generated.ts";
+      const repeats = turn.repeats ?? 40;
+      const idx = partial.content.length;
+      const call: ToolCall = {
+        type: "toolCall",
+        id: turn.toolCallId ?? `write_loop_${Date.now()}`,
+        name: "write",
+        arguments: { path: targetPath, content: "" },
+      };
+      partial.content.push(call);
+      stream.push({ type: "toolcall_start", contentIndex: idx, partial });
+      const header = `{"path":${JSON.stringify(targetPath)},"content":"`;
+      stream.push({ type: "toolcall_delta", contentIndex: idx, delta: header, partial });
+      let content = "";
+      for (let i = 0; i < repeats; i += 1) {
+        if (options?.signal?.aborted) {
+          finishAborted();
+          return;
+        }
+        const chunkLine = 'await second.stop();\nconsole.log("form fill and file upload: ok");\n';
+        content += chunkLine;
+        call.arguments = { path: targetPath, content };
+        const jsonDelta = chunkLine
+          .replaceAll("\\", "\\\\")
+          .replaceAll('"', '\\"')
+          .replaceAll("\n", "\\n");
+        stream.push({ type: "toolcall_delta", contentIndex: idx, delta: jsonDelta, partial });
+        if ((turn.delayMs ?? 2) > 0) await waitMs(turn.delayMs ?? 2);
+      }
+      if (options?.signal?.aborted) {
+        finishAborted();
+        return;
+      }
+      stream.push({ type: "toolcall_delta", contentIndex: idx, delta: '"}', partial });
+      stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: call, partial });
+      const doneMessage: AssistantMessage = { ...partial, stopReason: "toolUse" };
+      stream.push({ type: "done", reason: "toolUse", message: doneMessage });
+      stream.end(doneMessage);
+      return;
+    }
+
+    if (turn.kind === "truncated-length-write") {
+      const idx = partial.content.length;
+      const call: ToolCall = {
+        type: "toolCall",
+        id: turn.toolCallId ?? `trunc_${Date.now()}`,
+        name: "write",
+        arguments: {
+          path: turn.path ?? "src/big.ts",
+          content: turn.content ?? "export const partial = true;\n",
+        },
+      };
+      partial.content.push(call);
+      stream.push({ type: "toolcall_start", contentIndex: idx, partial });
+      stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: call, partial });
+      const lengthMessage: AssistantMessage = { ...partial, stopReason: "length" };
+      stream.push({ type: "done", reason: "length", message: lengthMessage });
+      stream.end(lengthMessage);
       return;
     }
 
@@ -462,15 +551,15 @@ export async function createPiSessionHarness(
       }
     });
 
-    pi.events.on("loop-police:detection", (payload) => {
+    pi.events.on("loop-recovery:detect", (payload) => {
       const eventName =
         typeof payload === "object" &&
         payload !== null &&
-        "event" in payload &&
-        typeof payload.event === "string"
-          ? payload.event
+        "kind" in payload &&
+        typeof payload.kind === "string"
+          ? payload.kind
           : "unknown";
-      lifecycleEvents.push({ stage: "bus:loop-police:detection", eventName });
+      lifecycleEvents.push({ stage: "bus:loop-recovery:detect", eventName });
     });
 
     pi.on("message_end", (event, ctx) => {
@@ -502,11 +591,6 @@ export async function createPiSessionHarness(
     });
   };
 
-  const additionalExtensionPaths = [
-    ...(options.loadLoopPolice === false ? [] : [loopPoliceEntryPath]),
-    ...(options.additionalExtensionPaths ?? []),
-  ];
-
   const settingsManager = options.settingsManager ?? SettingsManager.inMemory();
   const resourceLoader = new DefaultResourceLoader({
     cwd,
@@ -517,7 +601,7 @@ export async function createPiSessionHarness(
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    additionalExtensionPaths,
+    additionalExtensionPaths: options.additionalExtensionPaths ?? [],
     extensionFactories: [harnessObserverFactory, ...(options.extensionFactories ?? [])],
   });
   await resourceLoader.reload();

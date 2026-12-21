@@ -6,7 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import { LOOP_RECOVERY_DETECTION_CHANNEL } from "../src/loop-detection-engine.ts";
 import { registerLoopRecoveryExtension } from "../src/loop-recovery-runtime.ts";
 import {
   type FallbackMode,
@@ -250,16 +250,14 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       fallbackModelId: FALLBACK_MOCK_MODEL.id,
     });
     await blocked.emit("session_start");
-    blocked.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
-      event: "semantic_loop",
+    blocked.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, {
+      kind: "thinking_cycle",
       timestamp: "2026-12-21T12:20:00.000Z",
       model: DEFAULT_MOCK_MODEL,
       sessionId: "adaptive-test-session",
-      sessionFile: null,
-      cwd: process.cwd(),
       turnIndex: 0,
       consecutiveLoops: 1,
-      details: {},
+      summary: "blocked-scope",
     });
     await blocked.emit("agent_settled", { aborted: true });
     expect(blocked.setModel).not.toHaveBeenCalled();
@@ -277,16 +275,14 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       fallbackModelId: FALLBACK_MOCK_MODEL.id,
     });
     await allowed.emit("session_start");
-    allowed.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
-      event: "semantic_loop",
+    allowed.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, {
+      kind: "thinking_cycle",
       timestamp: "2026-12-21T12:21:00.000Z",
       model: DEFAULT_MOCK_MODEL,
       sessionId: "adaptive-test-session",
-      sessionFile: null,
-      cwd: process.cwd(),
       turnIndex: 0,
       consecutiveLoops: 1,
-      details: {},
+      summary: "allowed-scope",
     });
     await allowed.emit("agent_settled", { aborted: true });
     expect(allowed.setModel).toHaveBeenCalledTimes(1);
@@ -339,7 +335,7 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       sessionId: toSessionId("s"),
       provider: "mock-fw",
       modelId: DEFAULT_MOCK_MODEL.id,
-      loopEvent: "semantic_loop",
+      loopEvent: "thinking_cycle",
       strategy: "clean-resume",
       attemptNumber: 1,
       recoveryDelayMs: 0,
@@ -368,16 +364,14 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       compactThreshold: 80,
     });
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
-      event: "semantic_loop",
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, {
+      kind: "thinking_cycle",
       timestamp: "2026-12-21T12:25:00.000Z",
       model: DEFAULT_MOCK_MODEL,
       sessionId: "adaptive-test-session",
-      sessionFile: null,
-      cwd: process.cwd(),
       turnIndex: 0,
       consecutiveLoops: 1,
-      details: {},
+      summary: "compact-trigger",
     });
     await rig.emit("agent_settled", { aborted: true });
 

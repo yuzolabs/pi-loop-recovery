@@ -1,7 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { sanitizeLoopContextMessages } from "../src/context-sanitization.ts";
+import {
+  LOOP_RECOVERY_TRUNCATION_MARKER,
+  sanitizeLoopContextMessages,
+} from "../src/context-sanitization.ts";
 import { DEFAULT_LOOP_RECOVERY_CONFIG } from "../src/loop-recovery-config.ts";
 import { createEmptyExclusionState } from "../src/recovery-domain.ts";
 
@@ -49,12 +52,12 @@ describe("sanitizeLoopContextMessages", () => {
     expect(result.messages).toBe(messages);
   });
 
-  it("preserves clean text prefix and removes output loop truncation marker", () => {
+  it("preserves clean text prefix via outputPrefixLengths and strips truncation marker", () => {
     const assistant = makeAssistant({
       content: [
         {
           type: "text",
-          text: "Summary before loop.\n\n[OUTPUT LOOP — truncated by loop-police]",
+          text: `Summary before loop.\nRepeated tail.\n${LOOP_RECOVERY_TRUNCATION_MARKER}`,
           textSignature: "sig-drop-me",
         },
       ],
@@ -64,7 +67,11 @@ describe("sanitizeLoopContextMessages", () => {
 
     const result = sanitizeLoopContextMessages({
       messages: [assistant],
-      exclusionState: { excludedAssistantTimestamps: [10], excludedRecoveryAttemptIds: [] },
+      exclusionState: {
+        excludedAssistantTimestamps: [10],
+        excludedRecoveryAttemptIds: [],
+        outputPrefixLengths: { "10": "Summary before loop.".length },
+      },
       config: DEFAULT_LOOP_RECOVERY_CONFIG,
       activeAttemptId: null,
     });
@@ -75,7 +82,7 @@ describe("sanitizeLoopContextMessages", () => {
     expect(cleaned.content).toEqual([{ type: "text", text: "Summary before loop." }]);
   });
 
-  it("preserves completed toolCall and toolResult pairs while stripping tainted thinking and stale recovery messages", () => {
+  it("preserves completed toolCall and toolResult pairs while stripping trailing tainted thinking and stale recovery messages", () => {
     const toolResult: ToolResultMessage = {
       role: "toolResult",
       toolCallId: "call-1",
@@ -88,7 +95,7 @@ describe("sanitizeLoopContextMessages", () => {
       content: [
         { type: "thinking", thinking: "Clean analysis." },
         { type: "toolCall", id: "call-1", name: "edit", arguments: { path: "a.ts" } },
-        { type: "thinking", thinking: "[SEMANTIC LOOP — truncated by loop-police]" },
+        { type: "thinking", thinking: `Repeated reasoning ${LOOP_RECOVERY_TRUNCATION_MARKER}` },
       ],
       stopReason: "aborted",
       timestamp: 11,
@@ -98,13 +105,6 @@ describe("sanitizeLoopContextMessages", () => {
       messages: [
         assistantWithTool,
         toolResult,
-        {
-          role: "custom",
-          customType: "loop-police",
-          content: "LOOP DETECTED",
-          display: true,
-          timestamp: 13,
-        },
         {
           role: "custom",
           customType: "loop-recovery",
@@ -122,7 +122,10 @@ describe("sanitizeLoopContextMessages", () => {
           timestamp: 15,
         },
       ],
-      exclusionState: { excludedAssistantTimestamps: [11], excludedRecoveryAttemptIds: ["old-1"] },
+      exclusionState: {
+        excludedAssistantTimestamps: [11],
+        excludedRecoveryAttemptIds: ["old-1"],
+      },
       config: DEFAULT_LOOP_RECOVERY_CONFIG,
       activeAttemptId: "active-2",
     });
@@ -140,5 +143,38 @@ describe("sanitizeLoopContextMessages", () => {
     if (result.messages[2]?.role === "custom") {
       expect(result.messages[2].details).toEqual({ attemptId: "active-2" });
     }
+  });
+
+  it("drops truncated stopReason=length write toolCall and its orphaned error toolResult", () => {
+    const truncated = makeAssistant({
+      content: [
+        {
+          type: "toolCall",
+          id: "len-1",
+          name: "write",
+          arguments: { path: "src/a.ts", content: "x" },
+        },
+      ],
+      stopReason: "length",
+      timestamp: 30,
+    });
+    const orphanError: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: "len-1",
+      toolName: "write",
+      content: [{ type: "text", text: "Truncated tool call" }],
+      isError: true,
+      timestamp: 31,
+    };
+
+    const result = sanitizeLoopContextMessages({
+      messages: [truncated, orphanError],
+      exclusionState: { excludedAssistantTimestamps: [30], excludedRecoveryAttemptIds: [] },
+      config: DEFAULT_LOOP_RECOVERY_CONFIG,
+      activeAttemptId: null,
+    });
+
+    expect(result.changed).toBe(true);
+    expect(result.messages).toHaveLength(0);
   });
 });

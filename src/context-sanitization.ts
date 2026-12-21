@@ -7,34 +7,12 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ContextExclusionState, EffectiveRecoveryConfig } from "./recovery-domain.ts";
 
-const THINKING_LOOP_MARKERS = [
-  "[THINKING LOOP — truncated by loop-police]",
-  "[SEMANTIC LOOP — truncated by loop-police]",
-  "[REDERIVED REASONING — trimmed by loop-police",
-  "[REASONING STAGNATION — repeated reasoning removed by loop-police.]",
-  "[DOOM LOOP REASONING — removed from model context by loop-police.]",
-] as const;
-
-const OUTPUT_LOOP_MARKERS = [
-  "[OUTPUT LOOP — truncated by loop-police]",
-  "[SEMANTIC OUTPUT LOOP — truncated by loop-police]",
-] as const;
+export const LOOP_RECOVERY_TRUNCATION_MARKER = "[loop-recovery: truncated]";
 
 export interface ContextSanitizationResult {
   changed: boolean;
   excludedCount: number;
   messages: AgentMessage[];
-}
-
-function findMarkerIndex(text: string, markers: readonly string[]): number {
-  let earliest = -1;
-  for (const marker of markers) {
-    const idx = text.indexOf(marker);
-    if (idx !== -1 && (earliest === -1 || idx < earliest)) {
-      earliest = idx;
-    }
-  }
-  return earliest;
 }
 
 function extractAttemptId(details: unknown): string | null {
@@ -44,33 +22,55 @@ function extractAttemptId(details: unknown): string | null {
   return typeof candidate === "string" ? candidate : null;
 }
 
-const ALL_LOOP_MARKERS = [...THINKING_LOOP_MARKERS, ...OUTPUT_LOOP_MARKERS] as const;
-
 function sanitizeAssistantMessage(
   message: AssistantMessage,
   isTimestampExcluded: boolean,
+  cleanOutputPrefixLength: number | undefined,
   completedToolCallIds: ReadonlySet<string>,
-): { changed: boolean; dropped: boolean; message: AssistantMessage | null } {
-  const hasThinkingMarker = message.content.some(
+): {
+  changed: boolean;
+  dropped: boolean;
+  droppedToolCallIds: string[];
+  message: AssistantMessage | null;
+} {
+  const hasMarker = message.content.some(
     (block) =>
-      block.type === "thinking" && findMarkerIndex(block.thinking, THINKING_LOOP_MARKERS) !== -1,
+      (block.type === "thinking" && block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER)) ||
+      (block.type === "text" && block.text.includes(LOOP_RECOVERY_TRUNCATION_MARKER)),
   );
-  const hasTextMarker = message.content.some(
-    (block) => block.type === "text" && findMarkerIndex(block.text, ALL_LOOP_MARKERS) !== -1,
-  );
-  const isTaintedAborted = isTimestampExcluded && message.stopReason === "aborted";
+  const isInterruptedStop = message.stopReason === "aborted" || message.stopReason === "length";
+  const isTainted = (isTimestampExcluded && isInterruptedStop) || hasMarker;
 
-  if (!hasThinkingMarker && !hasTextMarker && !isTaintedAborted) {
-    return { changed: false, dropped: false, message };
+  if (!isTainted && cleanOutputPrefixLength === undefined) {
+    return { changed: false, dropped: false, droppedToolCallIds: [], message };
+  }
+
+  let lastCompletedToolIndex = -1;
+  for (let i = 0; i < message.content.length; i += 1) {
+    const block = message.content[i];
+    if (block?.type === "toolCall" && completedToolCallIds.has(block.id)) {
+      lastCompletedToolIndex = i;
+    }
   }
 
   let modified = false;
+  const droppedToolCallIds: string[] = [];
   const nextContent: (TextContent | ThinkingContent | ToolCall)[] = [];
 
-  for (const block of message.content) {
+  for (let i = 0; i < message.content.length; i += 1) {
+    const block = message.content[i];
+    if (block === undefined) continue;
+
     if (block.type === "thinking") {
-      const markerIdx = findMarkerIndex(block.thinking, THINKING_LOOP_MARKERS);
-      if (markerIdx !== -1 || (isTaintedAborted && !hasThinkingMarker && !hasTextMarker)) {
+      const hasThinkingMarker = block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER);
+      const isTrailingAfterCompletedTool =
+        lastCompletedToolIndex !== -1 && i > lastCompletedToolIndex;
+      const shouldDropThinking =
+        hasThinkingMarker ||
+        (isTimestampExcluded &&
+          isInterruptedStop &&
+          (lastCompletedToolIndex === -1 || isTrailingAfterCompletedTool));
+      if (shouldDropThinking) {
         modified = true;
         continue;
       }
@@ -79,7 +79,15 @@ function sanitizeAssistantMessage(
     }
 
     if (block.type === "text") {
-      const markerIdx = findMarkerIndex(block.text, ALL_LOOP_MARKERS);
+      const markerIdx = block.text.indexOf(LOOP_RECOVERY_TRUNCATION_MARKER);
+      if (cleanOutputPrefixLength !== undefined && cleanOutputPrefixLength < block.text.length) {
+        modified = true;
+        const cleanPrefix = block.text.slice(0, cleanOutputPrefixLength).trimEnd();
+        if (cleanPrefix.length > 0) {
+          nextContent.push({ type: "text", text: cleanPrefix });
+        }
+        continue;
+      }
       if (markerIdx !== -1) {
         modified = true;
         const cleanPrefix = block.text.slice(0, markerIdx).trimEnd();
@@ -93,8 +101,9 @@ function sanitizeAssistantMessage(
     }
 
     if (block.type === "toolCall") {
-      if (message.stopReason === "aborted" && !completedToolCallIds.has(block.id)) {
+      if ((isInterruptedStop || isTimestampExcluded) && !completedToolCallIds.has(block.id)) {
         modified = true;
+        droppedToolCallIds.push(block.id);
         continue;
       }
       nextContent.push(block);
@@ -102,21 +111,20 @@ function sanitizeAssistantMessage(
   }
 
   if (!modified) {
-    return { changed: false, dropped: false, message };
+    return { changed: false, dropped: false, droppedToolCallIds: [], message };
   }
 
   if (nextContent.length === 0) {
-    return { changed: true, dropped: true, message: null };
+    return { changed: true, dropped: true, droppedToolCallIds, message: null };
   }
 
   const hasToolCall = nextContent.some((block) => block.type === "toolCall");
   const sanitized: AssistantMessage = {
     ...message,
     content: nextContent,
-    stopReason:
-      message.stopReason === "aborted" ? (hasToolCall ? "toolUse" : "stop") : message.stopReason,
+    stopReason: isInterruptedStop ? (hasToolCall ? "toolUse" : "stop") : message.stopReason,
   };
-  return { changed: true, dropped: false, message: sanitized };
+  return { changed: true, dropped: false, droppedToolCallIds, message: sanitized };
 }
 
 export function sanitizeLoopContextMessages(input: {
@@ -126,24 +134,40 @@ export function sanitizeLoopContextMessages(input: {
   activeAttemptId: string | null;
 }): ContextSanitizationResult {
   const excludedTimestamps = new Set(input.exclusionState.excludedAssistantTimestamps);
+  const outputPrefixLengths = input.exclusionState.outputPrefixLengths ?? {};
   const completedToolCallIds = new Set<string>();
+  const abortedLengthToolCallIds = new Set<string>();
+
   for (const message of input.messages) {
-    if (message.role === "toolResult") {
+    if (message.role === "assistant" && message.stopReason === "length") {
+      for (const block of message.content) {
+        if (block.type === "toolCall") {
+          abortedLengthToolCallIds.add(block.id);
+        }
+      }
+    }
+    if (message.role === "toolResult" && !message.isError) {
+      completedToolCallIds.add(message.toolCallId);
+    }
+  }
+
+  for (const message of input.messages) {
+    if (
+      message.role === "toolResult" &&
+      message.isError &&
+      !abortedLengthToolCallIds.has(message.toolCallId)
+    ) {
       completedToolCallIds.add(message.toolCallId);
     }
   }
 
   let changed = false;
   let excludedCount = 0;
+  const droppedToolCallIds = new Set<string>();
   const output: AgentMessage[] = [];
 
   for (const message of input.messages) {
     if (message.role === "custom" && input.config.context.removeRecoveryMessages) {
-      if (message.customType === "loop-police") {
-        changed = true;
-        excludedCount += 1;
-        continue;
-      }
       if (message.customType === "loop-recovery") {
         const attemptId = extractAttemptId(message.details);
         if (input.activeAttemptId !== null && attemptId === input.activeAttemptId) {
@@ -157,9 +181,13 @@ export function sanitizeLoopContextMessages(input: {
     }
 
     if (message.role === "assistant" && input.config.context.removeLoopMessages) {
+      const prefixLength = outputPrefixLengths[String(message.timestamp)];
       const result = sanitizeAssistantMessage(
         message,
         excludedTimestamps.has(message.timestamp),
+        typeof prefixLength === "number" && Number.isFinite(prefixLength) && prefixLength >= 0
+          ? prefixLength
+          : undefined,
         completedToolCallIds,
       );
       if (result.changed) {
@@ -167,10 +195,23 @@ export function sanitizeLoopContextMessages(input: {
         if (result.dropped) {
           excludedCount += 1;
         }
+        for (const id of result.droppedToolCallIds) {
+          droppedToolCallIds.add(id);
+        }
       }
       if (result.message !== null) {
         output.push(result.message);
       }
+      continue;
+    }
+
+    if (
+      message.role === "toolResult" &&
+      message.isError &&
+      droppedToolCallIds.has(message.toolCallId)
+    ) {
+      changed = true;
+      excludedCount += 1;
       continue;
     }
 

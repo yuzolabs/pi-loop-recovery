@@ -7,6 +7,8 @@ const TEST_COMMAND_PATTERN =
 export interface ProgressTrackerSnapshot {
   readSignatures: string[];
   searchSignatures: string[];
+  writeSignaturesByPath: Record<string, string[]>;
+  editSignaturesByPath: Record<string, string[]>;
   lastToolErrors: Record<string, string>;
   lastTestOutputSignature: string | null;
 }
@@ -15,6 +17,8 @@ export function createEmptyProgressTracker(): ProgressTrackerSnapshot {
   return {
     readSignatures: [],
     searchSignatures: [],
+    writeSignaturesByPath: {},
+    editSignaturesByPath: {},
     lastToolErrors: {},
     lastTestOutputSignature: null,
   };
@@ -34,7 +38,7 @@ function buildReadSignature(args: Record<string, unknown>): string {
 
 function hashShortText(text: string): string {
   let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length; i += 1) {
     hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
@@ -60,15 +64,54 @@ export function classifyToolProgress(input: {
     };
   }
 
-  if (toolKey === "edit" || toolKey === "write") {
+  if (toolKey === "write") {
+    const filePath = normalizeStringArg(args, "path");
+    const sig = hashShortText(normalizeStringArg(args, "content"));
+    const prev = snapshot.writeSignaturesByPath[filePath] ?? [];
+    const nextReads =
+      filePath.length > 0
+        ? snapshot.readSignatures.filter((item) => !item.startsWith(`${filePath}#`))
+        : snapshot.readSignatures;
+    const nextWrites = {
+      ...snapshot.writeSignaturesByPath,
+      [filePath]: [...prev, sig],
+    };
+    const progress: TurnProgressKind =
+      prev.includes(sig) || prev.length >= 2 ? "none" : prev.length === 1 ? "weak" : "strong";
+    return {
+      progress,
+      nextSnapshot: {
+        ...snapshot,
+        readSignatures: nextReads,
+        writeSignaturesByPath: nextWrites,
+      },
+    };
+  }
+
+  if (toolKey === "edit") {
     const editedPath = normalizeStringArg(args, "path");
+    const sig = hashShortText(JSON.stringify(args));
+    const prev = snapshot.editSignaturesByPath[editedPath] ?? [];
     const nextReads =
       editedPath.length > 0
-        ? snapshot.readSignatures.filter((sig) => !sig.startsWith(`${editedPath}#`))
+        ? snapshot.readSignatures.filter((item) => !item.startsWith(`${editedPath}#`))
         : snapshot.readSignatures;
+    const nextEdits = {
+      ...snapshot.editSignaturesByPath,
+      [editedPath]: [...prev, sig],
+    };
+    const progress: TurnProgressKind = prev.includes(sig)
+      ? "none"
+      : prev.length >= 2
+        ? "weak"
+        : "strong";
     return {
-      progress: "strong",
-      nextSnapshot: { ...snapshot, readSignatures: nextReads },
+      progress,
+      nextSnapshot: {
+        ...snapshot,
+        readSignatures: nextReads,
+        editSignaturesByPath: nextEdits,
+      },
     };
   }
 
@@ -101,7 +144,12 @@ export function classifyToolProgress(input: {
       if (snapshot.lastTestOutputSignature !== sig) {
         return {
           progress: "strong",
-          nextSnapshot: { ...snapshot, lastTestOutputSignature: sig },
+          nextSnapshot: {
+            ...snapshot,
+            writeSignaturesByPath: {},
+            editSignaturesByPath: {},
+            lastTestOutputSignature: sig,
+          },
         };
       }
       return { progress: "none", nextSnapshot: snapshot };

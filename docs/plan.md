@@ -2,11 +2,11 @@
 
 この文書は、`pi-loop-recovery` の設計、必要なプログラミング言語とツール基盤、CI 構成、開発ロードマップをまとめた原本です。閲覧用の HTML ビューは [plan.html](plan.html) にあります。内容を更新する場合はこの Markdown ファイルを編集し、`docs/plan.html` を再生成してください。
 
-今回のセッションを調査したところ、ループの検知そのものよりも、検知後の復帰処理に改善の余地を確認できました。既存の `pi-loop-police` を置き換えるのではなく、まずは検知を任せ、コンテキストの非破壊修復と `agent_settled` 基準の自動再開を担う拡張機能として開発します。将来的には、`pi-loop-police` に依存しない単独動作も視野に入れます。
+本設計では、ループの検知から中断、コンテキストの非破壊修復、`agent_settled` 基準の自動再開までを `pi-loop-recovery` の 1 パッケージに統合して単独動作させます。v0.4.0 では思考・出力に加えて、`toolcall_delta`（`write` や `edit`）と行番号付き単一改行コードの反復、同一パスへの反復 `write`、および `stopReason === "length"` の切り詰めにも内蔵エンジンで対応します。
 
 ## 1. 実際のセッションの分析
 
-対象セッションは `00000000-0000-7000-8000-000000000001` です。セッションの JSONL と、インストール済みの `pi-loop-police` v1.14.1 の実装を確認しました。
+対象セッションは `00000000-0000-7000-8000-000000000001` です。セッションの JSONL を確認しました。
 
 ### 発生状況
 
@@ -50,7 +50,7 @@
 ループ発生
     |
     v
-pi-loop-police が検知・中断・切り詰め
+内蔵検知エンジンが検知・中断・切り詰め
     |
     v
 停止 <--------- ユーザーが「続き」と入力
@@ -67,9 +67,9 @@ pi-loop-police が検知・中断・切り詰め
 
 この手動操作と再発の両方を改善することが、本パッケージの目的です。
 
-## 2. 既存の `pi-loop-police` だけでは解決しない理由
+## 2. 既存の単純な再送だけでは解決しない理由
 
-`pi-loop-police` v1.14.1 には、既に以下の機能が実装されています。
+一般的なループ検知拡張機能には、以下の機能が備わっていることがあります。
 
 - ストリーミング中のループ検知。
 - 生成の中断。
@@ -84,7 +84,7 @@ pi-loop-police が検知・中断・切り詰め
 
 ```typescript
 pi.sendMessage(
-  { customType: "loop-police", content: withSuffix(advice), display: true },
+  { customType: "loop-recovery", content: withSuffix(advice), display: true },
   { triggerTurn: true }
 );
 ```
@@ -93,16 +93,16 @@ pi.sendMessage(
 
 ### ローカル実装調査で確認した自動再開不発の仕組み
 
-`@earendil-works/pi-coding-agent` v1.10.0（`dist/core/agent-session.js` および `node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js`）と `pi-loop-police` v1.14.1（`extensions/loop-police.ts`）のコードを照合した結果、次の処理順序を確認しました。
+`@earendil-works/pi-coding-agent` v1.10.0（`dist/core/agent-session.js` および `node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js`）のコードを照合した結果、次の処理順序を確認しました。
 
-1. `pi-loop-police` は `message_update` 内で `ctx.abort()` を呼びます。このとき Pi 内部で `_agentRunAbortRequested = true` が設定されます。
-2. 直後の `message_end` 内で、`pi-loop-police` は `pi.sendMessage({ customType: "loop-police", ... }, { triggerTurn: true })` を呼びます。
+1. 検知側が `message_update` 内で `ctx.abort()` を呼びます。このとき Pi 内部で `_agentRunAbortRequested = true` が設定されます。
+2. 直後の `message_end` 内で、`pi.sendMessage({ customType: "loop-recovery", ... }, { triggerTurn: true })` を呼びます。
 3. `message_end` の時点では `AgentSession.isStreaming`（内部フィールド `_isAgentRunActive`）がまだ `true` です。そのため `sendCustomMessage()` は `_startRun()` を呼ばず、`this.agent.steer(appMessage)` でインメモリの `steeringQueue` にメッセージを積むだけで終了します。
 4. 直後に `agent-loop.js` は `message.stopReason === "aborted"` を検知し、`steeringQueue` を排出せずに `turn_end` と `agent_end` を発行して終了します。
 5. `_startRun()` も `while (!this._agentRunAbortRequested)` を通過して `_handlePostAgentRun()` および `_runBeforeSettleBoundary()` をスキップし、`agent_settled`（`aborted: true`）へ直行します。その結果、復帰ターンは開始されず、セッション JSONL にも復帰用メッセージが記録されません。
 6. 一方、`agent_settled` の発火時点では、内部状態の `_isAgentRunActive` が `false` に切り替わり、`_isEmittingAgentSettled` も `true` です。ここで呼ばれた `pi.sendMessage(..., { triggerTurn: true })` は `_deferredSettledActions` に積まれ、全 `agent_settled` ハンドラの完了直後に新規 `_startRun()`（`_agentRunAbortRequested = false`）として起動します。
 
-このことから、中断と再送のライフサイクル不一致が自動再開不発の直接原因と推定できます。なお、`steeringQueue` に残留した `customType: "loop-police"` メッセージが次回ターン開始時に排出される挙動については、Phase 1 の実測で検証しつつ `context` イベントで除外します。
+このことから、中断と再送のライフサイクル不一致が自動再開不発の直接原因と推定できます。なお、`steeringQueue` に残留した復帰用カスタムメッセージが次回ターン開始時に排出される挙動については、Phase 1 の実測で検証しつつ `context` イベントで除外します。
 
 ### 再発に関する残りの仮説
 
@@ -133,7 +133,7 @@ pi.sendMessage(
 | `pi-watchdog` | 異常状態を監視・復旧する | 3 / 5 |
 | `pi-deadlock` | 行き詰まりへの対処 | 2 / 5 |
 
-npm および GitHub 上での名前利用状況は未確認ですが、リポジトリ名との一致、`pi-loop-police`（Detect & Interrupt）と `pi-loop-recovery`（Clean & Resume）の明確な役割分担、検索性を重視し、本計画では `pi-loop-recovery` を正式名称として採用します。
+リポジトリ名との一致、ループからの自動復帰という機能の明快さ、および検索性を重視し、本計画では `pi-loop-recovery` を正式名称として採用します。
 
 ### 統一する識別子
 
@@ -264,13 +264,13 @@ GitHub Actions CI は次の構成にします。
 
 ### FR-01. ループの検知
 
-初期バージョンでは `pi-loop-police` が発行するイベントバス通知を購読し、独自の検知アルゴリズムを実装せずに連携します。
+v0.4.0 からは `src/loop-detection-engine.ts` の内蔵検知エンジンで思考・出力・ツール引数ストリームおよび反復 `write` を検知します。内部テストや連携用のイベントチャネル名は次のとおりです。
 
 ```typescript
-pi.events.emit("loop-police:detection", payload);
+pi.events.emit("loop-recovery:detect", payload);
 ```
 
-`pi-loop-police` v1.14.1 の `examples/listener-extension.ts` と `extensions/loop-police.ts` で確認したペイロード構造は `{ event, timestamp, model, sessionId, sessionFile, cwd, turnIndex, consecutiveLoops, details }` です。発行される主なイベント名は `thinking_loop`、`semantic_loop`、`output_loop`、`output_semantic_loop`、`rederived_reasoning`、`stagnation`、`tool_loop`、`file_scan_loop`、`redundant_reread`、`search_spiral` です。
+主な検知種別は `thinking_repeat`、`thinking_cycle`、`output_repeat`、`output_cycle`、`tool_argument_loop`、`truncated_write_loop`、`write_churn_loop`、`tool_sequence_loop`、`reasoning_stagnation`、`excessive_reread` です。
 
 | 検知対象 | 初期対応 | 復帰方針 |
 | --- | --- | --- |
@@ -307,7 +307,7 @@ pi.events.emit("loop-police:detection", payload);
 - ループした思考ブロック。
 - 反復している出力テキスト。
 - ループによって中断された不要な応答。
-- 以前の復帰用メッセージ（残留した `loop-police` カスタムメッセージを含む）。
+- 以前の復帰用メッセージ。
 - 重複したループ警告。
 - ループによって汚染された推論の署名や関連データ。
 - 再試行によって生成された不要なコンテキスト。
@@ -404,7 +404,7 @@ agent_settled
 自動再開（_deferredSettledActions 経由で新規ターン起動）
 ```
 
-`pi-loop-police` 自身にも復帰処理が存在するため、二重送信を防止します。既存の復帰処理で既にターンが開始された場合、`pi-loop-recovery` は送信せず、機能しなかった場合のみ復帰処理を担当します。
+他の拡張機能による復帰処理で既にターンが開始された場合は二重送信せず、`pi-loop-recovery` は処理をスキップします。
 
 ### FR-04. 段階的な復帰戦略
 
@@ -491,7 +491,7 @@ Last completed action: read
 {
   "enabled": true,
   "detection": {
-    "source": "loop-police"
+    "source": "builtin"
   },
   "recovery": {
     "maxConsecutiveAttempts": 3,
@@ -626,8 +626,8 @@ Intervention
 
 | 案 | 方式 | 初期実装コスト | 保守コスト | 制御の自由度 | 検知精度の再利用 | 競合リスク | 単独動作 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 案 A（採用） | `pi-loop-police` の補完 Extension | 低 | 低〜中 | 中 | 高い | あり（二重送信対策が必要） | 非対応 |
-| 案 B | `pi-loop-police` の Fork | 中 | 中〜高 | 高 | 高い | 低い | 対応 |
+| 案 A | 既存検知の補完 Extension | 低 | 低〜中 | 中 | 高い | あり（二重送信対策が必要） | 非対応 |
+| 案 B | 既存パッケージの Fork | 中 | 中〜高 | 高 | 高い | 低い | 対応 |
 | 案 C | 完全独自実装 | 高 | 高 | 最高 | なし（独自実装が必要） | 低い | 対応 |
 | 案 D | 上流パッケージへの修正 PR | 低〜中 | 低 | 低 | 高い | 低い | 対象外 |
 
@@ -636,12 +636,11 @@ Intervention
 |           Pi Agent           |
 +--------------+---------------+
                |
-       +-------v--------+
-       | pi-loop-police |
-       | 検知・中断      |
-       | 初期切り詰め    |
-       +-------+--------+
-               | loop-police:detection
+       +------------------+
+       | 内蔵検知エンジン |
+       | 検知・中断・保護 |
+       +--------+---------+
+                | loop-recovery:detect
        +-------v--------+
        |pi-loop-recovery|
        | 履歴の修復      |
@@ -651,7 +650,7 @@ Intervention
        +----------------+
 ```
 
-案 A から開始します。まず Phase 1 で自動再開不発の原因と残留 `steeringQueue` の挙動を実測し、補完 Extension では制御できない問題が確認された場合に限り、案 B や案 C を検討します。なお、単純なライフサイクル修正そのものは `pi-loop-police` への上流 PR 候補としても有用です。
+v0.4.0 からは単独動作する内蔵検知エンジン構成（案 C）を採用し、外部の検知パッケージへの依存を撤廃しています。
 
 ## 9. 内部設計案
 
@@ -709,7 +708,7 @@ pi-loop-recovery/
 │   └── index.ts
 ├── src/
 │   ├── detection/
-│   │   └── loop-police.ts
+│   │   └── loop-detection-engine.ts
 │   ├── recovery/
 │   │   ├── controller.ts
 │   │   ├── strategy.ts
@@ -792,10 +791,10 @@ pi-loop-recovery/
 
 既存の自動再開が失敗する原因と、補完 Extension 方式の成立条件を実測で確定します。
 
-- [x] `pi-loop-police` の検知イベント（`loop-police:detection`）を取得できるか確認する。
+- [x] 内蔵検知エンジンのイベントとライフサイクルを確認する。
 - [x] `message_end` から `agent_settled` までのイベント順序と `isStreaming` の値を実測記録する。
-- [x] `steeringQueue` に残留した `loop-police` メッセージが次回ターン開始時に排出されるか確認する。
-- [x] `pi-loop-police` 側との二重送信を防止できるか確認する。
+- [x] `steeringQueue` に残留した復帰用メッセージが次回ターン開始時に排出されるか確認する。
+- [x] 他拡張機能との二重送信を防止できるか確認する。
 - [x] `context` イベントおよび `context_edit` でループした応答を除外し、再読み込み・Compaction 後も維持できるか確認する。
 - [x] ユーザー中止と Extension による中断を確実に区別できるか確認する。
 - [x] 実際にプロバイダーへ送信されるリクエスト内容を検証する。
@@ -804,7 +803,7 @@ pi-loop-recovery/
 
 「続き」と入力しなくても作業が再開する状態を実現します。
 
-- [x] `pi-loop-police` 連携（境界でのペイロード検証を含む）。
+- [x] 内蔵ループ検知エンジン（境界でのペイロード検証、ツール引数ストリーム監視、反復 `write` 防止を含む）。
 - [x] 4種類の生成ループへの対応。
 - [x] 非破壊的なコンテキストのクリーンアップ。
 - [x] `agent_settled` 基準の自動再開と二重送信防止。
@@ -881,7 +880,7 @@ pi-loop-recovery/
 | リンター・フォーマッター | Biome v2（`@biomejs/biome`、`biome.jsonc`） |
 | 型検査・テスト | `tsc --noEmit`（strict）/ `vitest --run` + `jiti` ロード検査 |
 | CI | GitHub Actions `security-scan.yml`（`quality` ジョブ追加）+ `ci.yml` + `actions.lock` |
-| 検知方式 | `pi-loop-police` の `loop-police:detection` イベントを利用 |
+| 検知方式 | 内蔵検知エンジン（思考・出力・ツール引数ストリーム、`write` 反復ガード） |
 | 履歴修復方式 | 非破壊的なコンテキストフィルタリング（`context` イベント、Phase 1 で `context_edit` も比較） |
 | 自動再開 | `agent_settled` を基準に実行 |
 | 復帰戦略 | 段階的な復帰（Level 1 〜 Level 5） |
@@ -902,7 +901,7 @@ pi-loop-recovery/
 最終的には次の役割分担を実現します。
 
 ```text
-pi-loop-police
+pi-loop-recovery (Detection)
     Detect. Interrupt. Protect.
     ループを検知して止める。
 

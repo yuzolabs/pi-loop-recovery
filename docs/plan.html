@@ -768,12 +768,12 @@
     <header class="plan-hero">
       <div class="plan-eyebrow-row">
         <span>計画案・技術選定メモ</span>
-        <span class="plan-status-chip">状態: Phase 0〜4 実装完了（Phase 5 長時間検証待ち）</span>
+        <span class="plan-status-chip">状態: v0.4.0 単独検知対応完了（Phase 5 長時間検証待ち）</span>
         <time datetime="2026-12-21">更新: 2026-12-21</time>
       </div>
 
       <h1>pi-loop-recovery 開発計画と Phase 0 開発基盤・CI 設計</h1>
-      <p class="plan-thesis">既存の <code>pi-loop-police</code> にループ検知を任せつつ、非破壊コンテキスト修復と <code>agent_settled</code> 基準の自動再開を担う Pi Package を TypeScript で構築します。まず Phase 0 でリンター、フォーマッター、型検査、CI を整備します。</p>
+      <p class="plan-thesis">思考・出力・<code>toolcall_delta</code>（<code>write</code> / <code>edit</code>）のループ検知から、非破壊コンテキスト修復、<code>agent_settled</code> 基準の自動再開までを 1 パッケージに統合した Pi Package を TypeScript で構築します。</p>
 
       <dl class="plan-meta-list">
         <div class="plan-meta-item">
@@ -831,12 +831,12 @@
         <section class="plan-section" id="summary" aria-labelledby="summary-heading">
           <p class="plan-section-kicker">Summary</p>
           <h2 id="summary-heading">要約と今回の判断</h2>
-          <p>構想段階の仮称 <code>pi-unloop</code> を <code>pi-loop-recovery</code> に統一し、コマンド <code>/loop-recovery</code> および設定ファイル <code>loop-recovery.json</code> として設計します。ローカルの Pi（<code>@earendil-works/pi-coding-agent</code> v1.10.0）と <code>pi-loop-police</code> v1.14.1 を調査した結果、自動再開が不発になる仕組みがコード上で特定できました。</p>
+          <p>構想段階の仮称 <code>pi-unloop</code> を <code>pi-loop-recovery</code> に統一し、コマンド <code>/loop-recovery</code> および設定ファイル <code>loop-recovery.json</code> として設計します。ローカルの Pi（<code>@earendil-works/pi-coding-agent</code> v1.10.0）を調査した結果、自動再開が不発になる仕組みがコード上で特定できました。</p>
 
           <dl class="plan-summary-grid">
             <div class="plan-summary-item">
               <dt class="plan-summary-label">役割分担（採用案 A）</dt>
-              <dd><code>pi-loop-police</code> が検知・中断・保護を担当し、<code>pi-loop-recovery</code> がコンテキスト修復・段階的復帰・自動再開を担当します。</dd>
+              <dd>内蔵検知エンジンが思考・出力・ツール引数ストリームと反復 <code>write</code> を検知・中断し、復帰エンジンがコンテキスト修復・段階的復帰・自動再開を担当します。</dd>
             </div>
             <div class="plan-summary-item">
               <dt class="plan-summary-label">開発基盤（Phase 0）</dt>
@@ -856,7 +856,7 @@
         <section class="plan-section" id="root-cause" aria-labelledby="root-cause-heading">
           <p class="plan-section-kicker">Analysis &amp; Root Cause</p>
           <h2 id="root-cause-heading">現状の課題と自動再開不発の根本原因</h2>
-          <p>対象セッション <code>00000000-0000-7000-8000-000000000001</code>（Fireworks <code>deepseek-v4p1-flash-1214-ultrafast</code>、<code>pi-loop-police</code> v1.14.1）では、68回の応答すべてがループ中断に終わり、通常終了は 0回でした。一方、手動で「続き」を送信した直後は 11回中 8回（72.7%）がツール呼び出しまで進んでいます。</p>
+          <p>対象セッション <code>00000000-0000-7000-8000-000000000001</code>（Fireworks <code>deepseek-v4p1-flash-1214-ultrafast</code>）では、68回の応答すべてがループ中断に終わり、通常終了は 0回でした。一方、手動で「続き」を送信した直後は 11回中 8回（72.7%）がツール呼び出しまで進んでいます。</p>
 
           <div class="plan-metrics-grid" role="region" aria-label="対象セッションの主要数値">
             <div class="plan-metric">
@@ -882,7 +882,7 @@
           </div>
 
           <h3>コード確認で特定した自動再開不発のフロー</h3>
-          <p><code>@earendil-works/pi-coding-agent</code> v1.10.0（<code>dist/core/agent-session.js</code> と <code>pi-agent-core/dist/agent-loop.js</code>）および <code>pi-loop-police</code> v1.14.1（<code>extensions/loop-police.ts</code>）を照合し、次のライフサイクル不一致を確認しました。</p>
+          <p><code>@earendil-works/pi-coding-agent</code> v1.10.0（<code>dist/core/agent-session.js</code> と <code>pi-agent-core/dist/agent-loop.js</code>）を照合し、次のライフサイクル不一致を確認しました。</p>
 
           <ol class="plan-flow" aria-label="message_end 内 sendMessage が不発になり agent_settled で起動する流れ">
             <li class="plan-flow-step">
@@ -912,7 +912,7 @@
             </li>
           </ol>
 
-          <p><code>steeringQueue</code> に残留した <code>customType: "loop-police"</code> メッセージが次回ターン開始時に排出される挙動は未実測です。Phase 1（PR-02）で確認し、<code>context</code> イベントで除外します。</p>
+          <p><code>steeringQueue</code> に残留した復帰用カスタムメッセージが次回ターン開始時に排出される挙動を Phase 1（PR-02）で実測し、<code>context</code> イベントで除外します。</p>
 
           <div class="plan-table-scroll" tabindex="0" role="region" aria-label="再発に関する残りの仮説とループ内訳">
             <table class="plan-data-table">
@@ -966,7 +966,7 @@
               <ul>
                 <li>TypeScript・Biome v2・<code>tsc --noEmit</code>・Vitest・<code>prek</code>・GitHub Actions CI の整備（Phase 0）</li>
                 <li><code>message_end</code> から <code>agent_settled</code> までの実測と残留 <code>steeringQueue</code> 確認（Phase 1）</li>
-                <li><code>loop-police:detection</code> 連携による 4種類の生成ループと連続ループへの対応</li>
+                <li>内蔵エンジンによる思考・出力・ツール引数ストリームと反復 <code>write</code> への対応</li>
                 <li><code>context</code> イベントによる非破壊クリーニングと二重送信防止</li>
                 <li>Circuit Breaker、ユーザー中止優先、<code>/loop-recovery status|enable|disable</code></li>
                 <li>必須テストケース <code>T01</code> 〜 <code>T18</code>（モックプロバイダー＋実 Pi イベント処理）</li>
@@ -1080,7 +1080,7 @@
         <section class="plan-section" id="architecture" aria-labelledby="architecture-heading">
           <p class="plan-section-kicker">Architecture &amp; Strategy</p>
           <h2 id="architecture-heading">アーキテクチャ比較と段階的復帰戦略</h2>
-          <p><code>pi-loop-police</code> の補完 Extension（案 A）から着手し、Phase 1 の実測で制御不能な制約が見つかった場合のみ Fork（案 B）または独自実装（案 C）を検討します。</p>
+          <p>単独動作の <code>pi-loop-recovery</code> 拡張機能として、内蔵のストリーム検知・ツール実行前ゲート・コンテキスト修復・自動再開を統合しています。</p>
 
           <div class="plan-table-scroll" tabindex="0" role="region" aria-label="アーキテクチャ選択肢の比較表">
             <table class="plan-data-table">
@@ -1194,7 +1194,7 @@
             <li class="plan-timeline-item">
               <span class="plan-timeline-date">Phase 1 / PR-02（依存: PR-01）</span>
               <h3>原因調査・技術検証</h3>
-              <p><code>loop-police:detection</code> 購読、<code>message_end</code> 〜 <code>agent_settled</code> 順序、残留 <code>steeringQueue</code> の排出挙動、<code>context</code> と <code>context_edit</code> の再読込・Compaction 後維持、送信ペイロードを実測します。</p>
+              <p><code>message_end</code> 〜 <code>agent_settled</code> 順序、残留 <code>steeringQueue</code> の排出挙動、<code>context</code> フィルタリング、送信ペイロードを実測します。</p>
             </li>
             <li class="plan-timeline-item">
               <span class="plan-timeline-date">Phase 2（v0.1.0）/ PR-03（依存: PR-02・レビュー必須）</span>
@@ -1299,7 +1299,7 @@
             <article class="plan-risk-item">
               <span class="plan-risk-label"><span class="plan-tag" data-tone="warning">注意</span> 二重送信・無限再帰</span>
               <h3>既存復帰処理との競合と課金増加</h3>
-              <p><code>pi-loop-police</code> との二重送信や復帰機能自身のループで API 課金が増大する恐れがあります。</p>
+              <p>二重送信や復帰機能自身のループで API 課金が増大する恐れがあります。</p>
               <p><strong>対応:</strong> <code>agent_settled</code> で既存再開を確認し、判別共用体の状態機械と 3 種類の再試行上限で最大 1回を保証します。</p>
             </article>
             <article class="plan-risk-item">
@@ -1327,7 +1327,7 @@
 
           <aside class="plan-callout" data-tone="warning" aria-labelledby="unproven-phase1-heading">
             <h3 id="unproven-phase1-heading">未実証: Phase 1 で実測する項目</h3>
-            <p><code>steeringQueue</code> に残留した <code>loop-police</code> メッセージが次回ターン開始時に排出される挙動、<code>context</code> フィルタリングが再読み込み・Compaction 後も維持されるか（<code>context_edit</code> 併用の要否）、および npm / GitHub 上の <code>pi-loop-recovery</code> 名前の空き状況は未確認です。</p>
+            <p>長時間自律タスクにおける誤検知率・復帰成功率の実測、および npm / GitHub 上の配布運用は引き続き確認対象です。</p>
           </aside>
         </section>
 
@@ -1390,7 +1390,7 @@
             <div class="plan-details-body">
               <pre class="plan-code"><code>{
   "enabled": true,
-  "detection": { "source": "loop-police" },
+  "detection": { "source": "builtin" },
   "recovery": {
     "maxConsecutiveAttempts": 3,
     "maxAttemptsPerTask": 20,

@@ -1,7 +1,7 @@
 import {
   type ContextExclusionState,
   type EffectiveRecoveryConfig,
-  type LoopPoliceEventName,
+  type LoopKind,
   type LoopRecoveryStateEntryData,
   type ModelDescriptor,
   type RecoveryHistoryOutcome,
@@ -32,6 +32,17 @@ function finiteNumberOr(value: unknown, fallback: number): number {
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function parseOutputPrefixLengths(raw: unknown): Record<string, number> {
+  if (!isPlainRecord(raw)) return {};
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      result[key] = value;
+    }
+  }
+  return result;
 }
 
 export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntryData | null {
@@ -68,6 +79,7 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   const exclusionState: ContextExclusionState = {
     excludedAssistantTimestamps: [...excludedAssistantTimestamps],
     excludedRecoveryAttemptIds: [...excludedRecoveryAttemptIds],
+    outputPrefixLengths: parseOutputPrefixLengths(exclusionRaw["outputPrefixLengths"]),
   };
   const budget: RetryBudgetState = {
     consecutiveAttempts,
@@ -91,16 +103,16 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
 }
 
 const VALID_LOOP_EVENTS = new Set<string>([
-  "thinking_loop",
-  "semantic_loop",
-  "output_loop",
-  "output_semantic_loop",
-  "stagnation",
-  "rederived_reasoning",
-  "tool_loop",
-  "file_scan_loop",
-  "redundant_reread",
-  "search_spiral",
+  "thinking_repeat",
+  "thinking_cycle",
+  "output_repeat",
+  "output_cycle",
+  "tool_argument_loop",
+  "truncated_write_loop",
+  "write_churn_loop",
+  "tool_sequence_loop",
+  "reasoning_stagnation",
+  "excessive_reread",
 ]);
 
 const VALID_HISTORY_STRATEGIES = new Set<string>([
@@ -115,13 +127,14 @@ const VALID_HISTORY_OUTCOMES = new Set<string>([
   "resumed",
   "suspended",
   "cancelled",
+  "blocked-in-place",
   "skipped-existing-resume",
   "skipped-uncertain-tool",
   "skipped-user-abort",
   "skipped-session-changed",
 ]);
 
-function isLoopPoliceEventName(value: string): value is LoopPoliceEventName {
+function isLoopKind(value: string): value is LoopKind {
   return VALID_LOOP_EVENTS.has(value);
 }
 
@@ -145,7 +158,7 @@ export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord
     typeof sessionId !== "string" ||
     sessionId.length === 0 ||
     typeof loopEvent !== "string" ||
-    !isLoopPoliceEventName(loopEvent) ||
+    !isLoopKind(loopEvent) ||
     typeof strategy !== "string" ||
     !isHistoryStrategy(strategy) ||
     typeof outcome !== "string" ||
@@ -275,7 +288,6 @@ export function formatDoctorReport(input: {
   machineState: RecoveryMachineState;
   activeModel: ModelDescriptor | null;
   projectTrusted: boolean;
-  loopPoliceSeen: boolean;
   configWarnings: readonly string[];
   globalPath: string;
   projectPath: string;
@@ -293,8 +305,8 @@ export function formatDoctorReport(input: {
     `State: ${input.machineState.kind}`,
     `Active model: ${input.activeModel ? `${input.activeModel.provider}/${input.activeModel.id}` : "unknown"}`,
     `Project trusted: ${input.projectTrusted ? "yes" : "no"}`,
-    `loop-police:detection observed: ${input.loopPoliceSeen ? "yes" : "not yet in this session"}`,
-    `Resume hook: agent_settled (avoids message_end steeringQueue abort drop)`,
+    "Detection engine: builtin (stream + tool-call + write-guard)",
+    "Resume hook: agent_settled (avoids message_end steeringQueue abort drop)",
     `Global config path: ${input.globalPath}`,
     `Project config path: ${input.projectPath}`,
     `Effective fallback: enabled=${input.config.fallback.enabled}, mode=${input.config.fallback.mode}`,

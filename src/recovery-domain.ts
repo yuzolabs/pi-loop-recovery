@@ -13,19 +13,19 @@ export type FallbackMode = "once" | "until-progress" | "until-complete" | "perma
 
 export type NotificationMode = "off" | "compact" | "verbose";
 
-export type RecoverableStreamLoopEvent =
-  "thinking_loop" | "semantic_loop" | "output_loop" | "output_semantic_loop";
+export type StreamLoopKind =
+  "thinking_repeat" | "thinking_cycle" | "output_repeat" | "output_cycle" | "tool_argument_loop";
 
-export type RecoverablePostTurnLoopEvent = "stagnation" | "rederived_reasoning";
+export type ToolChurnLoopKind = "truncated_write_loop" | "write_churn_loop" | "tool_sequence_loop";
 
-export type ObservationalToolLoopEvent =
-  "tool_loop" | "file_scan_loop" | "redundant_reread" | "search_spiral";
+export type PostTurnLoopKind = "reasoning_stagnation";
 
-export type LoopPoliceEventName =
-  RecoverableStreamLoopEvent | RecoverablePostTurnLoopEvent | ObservationalToolLoopEvent;
+export type GuardLoopKind = "excessive_reread";
+
+export type LoopKind = StreamLoopKind | ToolChurnLoopKind | PostTurnLoopKind | GuardLoopKind;
 
 export type DetectionClassification =
-  "recoverable-stream" | "recoverable-post-turn" | "observational-tool";
+  "recoverable-stream" | "recoverable-tool-churn" | "recoverable-post-turn" | "in-place-tool-guard";
 
 export interface ModelDescriptor {
   id: string;
@@ -33,17 +33,19 @@ export interface ModelDescriptor {
   provider: string;
 }
 
-export interface ValidatedLoopDetection {
-  event: LoopPoliceEventName;
+export interface DetectedLoopEvent {
+  kind: LoopKind;
   classification: DetectionClassification;
   timestamp: string;
   model: ModelDescriptor | null;
   sessionId: SessionId;
-  sessionFile: string | null;
-  cwd: string;
   turnIndex: number;
   consecutiveLoops: number;
-  details: Record<string, unknown>;
+  cleanPrefixLength: number | null;
+  targetContentIndex: number | null;
+  toolName: string | null;
+  targetPath: string | null;
+  summary: string;
   dedupeKey: DetectionDedupeKey;
 }
 
@@ -55,8 +57,11 @@ export interface FallbackTarget {
 export interface PartialLoopRecoveryConfig {
   enabled?: boolean;
   detection?: {
-    source?: "loop-police";
+    source?: "builtin";
     includePostTurnLoops?: boolean;
+    streamCheckIntervalChars?: number;
+    maxWriteSamePathConsecutive?: number;
+    maxSameFileReads?: number;
   };
   recovery?: {
     maxConsecutiveAttempts?: number;
@@ -92,8 +97,11 @@ export interface PartialLoopRecoveryConfig {
 export interface EffectiveRecoveryConfig {
   enabled: boolean;
   detection: {
-    source: "loop-police";
+    source: "builtin";
     includePostTurnLoops: boolean;
+    streamCheckIntervalChars: number;
+    maxWriteSamePathConsecutive: number;
+    maxSameFileReads: number;
   };
   recovery: {
     maxConsecutiveAttempts: number;
@@ -129,6 +137,7 @@ export interface EffectiveRecoveryConfig {
 export interface ContextExclusionState {
   excludedAssistantTimestamps: number[];
   excludedRecoveryAttemptIds: string[];
+  outputPrefixLengths?: Record<string, number>;
 }
 
 export type TurnProgressKind = "none" | "weak" | "strong" | "candidate-complete";
@@ -143,6 +152,7 @@ export type RecoveryHistoryOutcome =
   | "resumed"
   | "suspended"
   | "cancelled"
+  | "blocked-in-place"
   | "skipped-existing-resume"
   | "skipped-uncertain-tool"
   | "skipped-user-abort"
@@ -153,7 +163,7 @@ export interface RecoveryHistoryRecord {
   sessionId: SessionId;
   provider: string | null;
   modelId: string | null;
-  loopEvent: LoopPoliceEventName;
+  loopEvent: LoopKind;
   strategy: RecoveryStrategyId | "circuit-breaker";
   attemptNumber: number;
   recoveryDelayMs: number;
@@ -182,13 +192,13 @@ export type RecoveryMachineState =
   | { kind: "monitoring"; turnIndex: number }
   | {
       kind: "detected";
-      detection: ValidatedLoopDetection;
+      detection: DetectedLoopEvent;
       abortedAssistantTimestamp: number | undefined;
       detectedAtMs: number;
     }
   | {
       kind: "waiting";
-      detection: ValidatedLoopDetection;
+      detection: DetectedLoopEvent;
       attemptId: RecoveryAttemptId;
       settledLeafId: string | null;
       generation: number;
@@ -202,7 +212,7 @@ export type RecoveryMachineState =
     }
   | {
       kind: "recovering";
-      detection: ValidatedLoopDetection;
+      detection: DetectedLoopEvent;
       attemptId: RecoveryAttemptId;
       strategy: RecoveryStrategyId;
       level: 1 | 2 | 3 | 4;
@@ -211,7 +221,7 @@ export type RecoveryMachineState =
   | {
       kind: "suspended";
       reason: string;
-      detection: ValidatedLoopDetection | undefined;
+      detection: DetectedLoopEvent | undefined;
       attempts: number;
       lastCompletedAction: string | null;
       suspendedAtMs: number;
@@ -253,10 +263,10 @@ export function toSessionId(raw: string): SessionId {
 export function buildDetectionDedupeKey(input: {
   sessionId: SessionId;
   turnIndex: number;
-  event: LoopPoliceEventName;
+  kind: LoopKind;
   timestamp: string;
 }): DetectionDedupeKey {
-  const candidate = `${input.sessionId}:${input.turnIndex}:${input.event}:${input.timestamp}`;
+  const candidate = `${input.sessionId}:${input.turnIndex}:${input.kind}:${input.timestamp}`;
   if (!isDetectionDedupeKey(candidate)) {
     throw new Error("DetectionDedupeKey must be a non-empty string.");
   }
@@ -283,6 +293,7 @@ export function createEmptyExclusionState(): ContextExclusionState {
   return {
     excludedAssistantTimestamps: [],
     excludedRecoveryAttemptIds: [],
+    outputPrefixLengths: {},
   };
 }
 

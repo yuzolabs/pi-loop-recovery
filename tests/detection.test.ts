@@ -242,6 +242,57 @@ describe("Standalone loop detection engine", () => {
     expect(cycleHit?.summary).toBe("line-cycle-20");
   });
 
+  it("passes normal files whose repeated 3-line idiom appears five times when tail lines stay unique", () => {
+    const repeatedIdiom = [
+      "  expect(result.ok).toBe(true);",
+      "  expect(result.errors).toEqual([]);",
+      "  expect(result.count).toBeGreaterThan(0);",
+    ].join("\n");
+    const prefix = Array.from(
+      { length: 100 },
+      (_, idx) => `const setupValue${idx} = initializeCase(${idx}, "unique-${idx}");`,
+    ).join("\n");
+    const repeatedBlock = Array.from({ length: 5 }, () => repeatedIdiom).join("\n");
+    const uniqueTail = Array.from(
+      { length: 25 },
+      (_, idx) => `const tailValue${idx} = finalizeCase(${idx}, "tail-${idx}");`,
+    ).join("\n");
+    const content = `${prefix}\n${repeatedBlock}\n${uniqueTail}\n`;
+    expect(detectNormalizedLineLoop(content)).toBeNull();
+  });
+
+  it("ignores fenced code blocks with blank lines and past paragraph anchors outside the tail", () => {
+    const fencedBlock = [
+      "```ts",
+      "const alphaValue = computeAlphaValueForTesting(input);",
+      "",
+      "const betaValue = computeBetaValueForTesting(input);",
+      "",
+      "```",
+    ].join("\n");
+    expect(
+      detectConceptBlockCycle([fencedBlock, fencedBlock, fencedBlock, fencedBlock].join("\n\n")),
+    ).toBeNull();
+
+    const repeatedParagraphs = [
+      "Let us re-read the configuration parser implementation to verify merging rules carefully.",
+      "Let us re-read the configuration parser implementation to verify merging rules right now.",
+      "Let us re-read the configuration parser implementation to verify merging rules again.",
+    ];
+    const nextTopics = [
+      "The verification step now covers the session lifecycle and recovery history output format.",
+      "After that we inspect the documentation updates and confirm the package manifest version.",
+    ];
+    expect(detectConceptBlockCycle([...repeatedParagraphs, ...nextTopics].join("\n\n"))).toBeNull();
+
+    const lowSimilarity = [
+      "Shared anchor opening phrase for validation uniqueAlpha bravo charlie delta echo foxtrot golf.",
+      "Shared anchor opening phrase for validation hotel india juliet kilo lima mike november oscar.",
+      "Shared anchor opening phrase for validation papa quebec romeo sierra tango uniform victor whiskey.",
+    ];
+    expect(detectConceptBlockCycle(lowSimilarity.join("\n\n"))).toBeNull();
+  });
+
   it("handles multi-hunk edit streaming, 3-copy tool thresholds, and duplicate edit hunks", () => {
     const engine = createLoopDetectionEngine();
     const hunks = ["openTab", "closeTab", "activateTab", "navigate", "reloadTab"].map(

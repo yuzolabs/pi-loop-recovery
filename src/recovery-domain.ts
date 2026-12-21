@@ -164,6 +164,8 @@ export interface RecoveryHistoryRecord {
   provider: string | null;
   modelId: string | null;
   loopEvent: LoopKind;
+  summary?: string;
+  lastCompletedAction?: string | null;
   strategy: RecoveryStrategyId | "circuit-breaker";
   attemptNumber: number;
   recoveryDelayMs: number;

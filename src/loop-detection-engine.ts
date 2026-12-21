@@ -25,6 +25,13 @@ const LOOP_CLASSIFICATIONS = {
 
 const TRIVIAL_SYNTAX_CHARS = new Set(["{", "}", "[", "]", "(", ")", ";", ",", "`", " "]);
 const NUMBER_PREFIX_DELIMITERS = new Set(["│", "|", ":", ".", ")"]);
+const MAX_LINE_CYCLE_PERIOD = 24;
+const SHINGLE_MIN_OCCURRENCES = 5;
+const SHINGLE_MAX_NOVEL_BODY_RATIO = 0.2;
+const SHINGLE_MIN_CLONED_BODY_RATIO = 0.75;
+const ANCHOR_MIN_MAX_PAIR_JACCARD = 0.5;
+const TOOL_EXACT_THREE_COPY_MAX_PERIOD = 256;
+const MIN_DUPLICATE_EDIT_HUNK_CHARS = 32;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -170,10 +177,11 @@ export function isTrivialSyntaxLine(normalized: string): boolean {
 
 export function detectExactTailPeriod(
   text: string,
-  options?: { minPeriod?: number; maxPeriod?: number },
+  options?: { minPeriod?: number; maxPeriod?: number; requireThreeCopiesBelowPeriod?: number },
 ): { cleanPrefixLength: number; period: number; copies: number } | null {
   const minPeriod = options?.minPeriod ?? 36;
   const maxPeriod = options?.maxPeriod ?? 1200;
+  const threeCopyThreshold = options?.requireThreeCopiesBelowPeriod ?? 72;
   const end = text.length;
   const upperBound = Math.min(maxPeriod, Math.floor(end / 2));
   if (end < minPeriod * 2 || upperBound < minPeriod) return null;
@@ -198,7 +206,7 @@ export function detectExactTailPeriod(
       cursor -= 1;
     }
     const copies = Math.floor(matched / period) + 1;
-    const minCopies = period < 72 ? 3 : 2;
+    const minCopies = period < threeCopyThreshold ? 3 : 2;
     if (copies < minCopies) continue;
     const unit = text.slice(end - period, end);
     if (countDistinctChars(unit) < 6) continue;
@@ -212,6 +220,62 @@ interface IndexedLine {
   norm: string;
   hash: string;
   startOffset: number;
+}
+
+function isShingleEpisodeLoop(
+  lines: readonly IndexedLine[],
+  positions: readonly number[],
+): boolean {
+  if (positions.length < SHINGLE_MIN_OCCURRENCES) return false;
+  const recent = positions.slice(-SHINGLE_MIN_OCCURRENCES);
+  const firstPos = recent[0];
+  const lastPos = recent[SHINGLE_MIN_OCCURRENCES - 1];
+  if (firstPos === undefined || lastPos === undefined) return false;
+
+  const spanEnd = Math.min(lines.length, lastPos + 3);
+  const lineFreq = new Map<string, number>();
+  for (let idx = firstPos; idx < spanEnd; idx += 1) {
+    const line = lines[idx];
+    if (line !== undefined) {
+      lineFreq.set(line.hash, (lineFreq.get(line.hash) ?? 0) + 1);
+    }
+  }
+
+  let totalBodyLines = 0;
+  let novelBodyLines = 0;
+  let clonedBodyLines = 0;
+  let intervalsWithTwoUniqueLines = 0;
+
+  for (let m = 0; m + 1 < recent.length; m += 1) {
+    const startOccurrence = recent[m];
+    const nextOccurrence = recent[m + 1];
+    if (startOccurrence === undefined || nextOccurrence === undefined) continue;
+    const bodyStart = startOccurrence + 3;
+    const bodyEnd = nextOccurrence;
+    const bodyLen = Math.max(0, bodyEnd - bodyStart);
+    totalBodyLines += bodyLen;
+
+    let intervalUnique = 0;
+    for (let idx = bodyStart; idx < bodyEnd; idx += 1) {
+      const freq = lineFreq.get(lines[idx]?.hash ?? "") ?? 0;
+      if (freq <= 1) {
+        intervalUnique += 1;
+        novelBodyLines += 1;
+      } else if (freq >= 4) {
+        clonedBodyLines += 1;
+      }
+    }
+    if (intervalUnique >= 2) {
+      intervalsWithTwoUniqueLines += 1;
+    }
+  }
+
+  if (totalBodyLines === 0) return true;
+  return (
+    intervalsWithTwoUniqueLines < recent.length - 1 &&
+    novelBodyLines / totalBodyLines <= SHINGLE_MAX_NOVEL_BODY_RATIO &&
+    clonedBodyLines / totalBodyLines >= SHINGLE_MIN_CLONED_BODY_RATIO
+  );
 }
 
 export function detectNormalizedLineLoop(
@@ -236,7 +300,7 @@ export function detectNormalizedLineLoop(
     lineStart = lineEnd + 1;
   }
 
-  for (let k = 1; k <= 16; k += 1) {
+  for (let k = 1; k <= MAX_LINE_CYCLE_PERIOD; k += 1) {
     const requiredRepeats = k <= 2 ? 4 : 3;
     const span = k * requiredRepeats;
     if (lines.length < span) continue;
@@ -280,7 +344,7 @@ export function detectNormalizedLineLoop(
     };
   }
 
-  const shingleCounts = new Map<string, { count: number; secondOffset: number }>();
+  const shinglePositions = new Map<string, { positions: number[]; secondOffset: number }>();
   for (let i = 0; i + 2 < lines.length; i += 1) {
     const l0 = lines[i];
     const l1 = lines[i + 1];
@@ -289,19 +353,25 @@ export function detectNormalizedLineLoop(
     const combinedLen = l0.norm.length + l1.norm.length + l2.norm.length;
     if (combinedLen < 75) continue;
     const key = `${l0.hash}|${l1.hash}|${l2.hash}`;
-    const existing = shingleCounts.get(key);
+    const existing = shinglePositions.get(key);
     if (existing === undefined) {
-      shingleCounts.set(key, { count: 1, secondOffset: l0.startOffset });
-    } else {
-      const nextCount = existing.count + 1;
-      const secondOffset = nextCount === 2 ? l0.startOffset : existing.secondOffset;
-      if (nextCount >= 5) {
-        return {
-          cleanPrefixLength: secondOffset,
-          summary: "line-shingle-3",
-        };
-      }
-      shingleCounts.set(key, { count: nextCount, secondOffset });
+      shinglePositions.set(key, { positions: [i], secondOffset: l0.startOffset });
+      continue;
+    }
+    const lastPos = existing.positions.at(-1);
+    if (lastPos !== undefined && i < lastPos + 3) continue;
+    existing.positions.push(i);
+    if (existing.positions.length === 2) {
+      existing.secondOffset = l0.startOffset;
+    }
+    if (
+      existing.positions.length >= SHINGLE_MIN_OCCURRENCES &&
+      isShingleEpisodeLoop(lines, existing.positions)
+    ) {
+      return {
+        cleanPrefixLength: existing.secondOffset,
+        summary: "line-shingle-3",
+      };
     }
   }
   return null;
@@ -385,7 +455,7 @@ function splitParagraphBlocks(text: string): ConceptBlock[] {
 
     if (rawBlock.includes("```")) continue;
     const trimmed = rawBlock.trim();
-    if (trimmed.length < 48) continue;
+    if (trimmed.length < 48 || trimmed.startsWith("|")) continue;
 
     const firstNewline = trimmed.indexOf("\n");
     const head =
@@ -411,19 +481,32 @@ export function detectConceptBlockCycle(
   const blocks = splitParagraphBlocks(text);
   if (blocks.length < 3) return null;
 
-  const anchorStats = new Map<string, { count: number; secondOffset: number }>();
+  const anchorGroups = new Map<string, { blocks: ConceptBlock[]; secondOffset: number }>();
   for (const block of blocks) {
     const anchor = block.normalized.slice(0, 42);
-    const prev = anchorStats.get(anchor);
+    const prev = anchorGroups.get(anchor);
     if (prev === undefined) {
-      anchorStats.set(anchor, { count: 1, secondOffset: block.startOffset });
-    } else {
-      const nextCount = prev.count + 1;
-      const secondOffset = nextCount === 2 ? block.startOffset : prev.secondOffset;
-      if (nextCount >= 3) {
-        return { cleanPrefixLength: secondOffset, summary: "paragraph-anchor-cycle" };
+      anchorGroups.set(anchor, { blocks: [block], secondOffset: block.startOffset });
+      continue;
+    }
+    prev.blocks.push(block);
+    if (prev.blocks.length === 2) {
+      prev.secondOffset = block.startOffset;
+    }
+    if (prev.blocks.length >= 3) {
+      const b0 = prev.blocks.at(-3);
+      const b1 = prev.blocks.at(-2);
+      const b2 = prev.blocks.at(-1);
+      if (b0 !== undefined && b1 !== undefined && b2 !== undefined) {
+        const maxPairSim = Math.max(
+          tokenJaccard(b0.tokens, b1.tokens),
+          tokenJaccard(b1.tokens, b2.tokens),
+          tokenJaccard(b0.tokens, b2.tokens),
+        );
+        if (maxPairSim >= ANCHOR_MIN_MAX_PAIR_JACCARD) {
+          return { cleanPrefixLength: prev.secondOffset, summary: "paragraph-anchor-cycle" };
+        }
       }
-      anchorStats.set(anchor, { count: nextCount, secondOffset });
     }
   }
 
@@ -467,29 +550,140 @@ function extractPathArg(args: Record<string, unknown>): string | null {
   return null;
 }
 
-function extractToolCandidatePayload(
+function isJsonWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+export function extractJsonStringPropertyValues(rawJson: string, propertyName: string): string[] {
+  const values: string[] = [];
+  const len = rawJson.length;
+  let i = 0;
+
+  const readJsonString = (): { value: string; closed: boolean } => {
+    let out = "";
+    i += 1;
+    while (i < len) {
+      const ch = rawJson[i] ?? "";
+      if (ch === '"') {
+        i += 1;
+        return { value: out, closed: true };
+      }
+      if (ch === "\\") {
+        if (i + 1 >= len) {
+          i += 1;
+          return { value: out, closed: false };
+        }
+        const next = rawJson[i + 1] ?? "";
+        if (next === "n") out += "\n";
+        else if (next === "r") out += "\r";
+        else if (next === "t") out += "\t";
+        else if (next === '"' || next === "\\" || next === "/") out += next;
+        else if (next === "u" && i + 5 < len) {
+          const hex = rawJson.slice(i + 2, i + 6);
+          const code = Number.parseInt(hex, 16);
+          if (!Number.isNaN(code)) {
+            out += String.fromCharCode(code);
+            i += 6;
+            continue;
+          }
+          out += next;
+        } else {
+          out += ch + next;
+        }
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return { value: out, closed: false };
+  };
+
+  while (i < len) {
+    if (rawJson[i] !== '"') {
+      i += 1;
+      continue;
+    }
+    const keyToken = readJsonString();
+    if (!keyToken.closed) break;
+    while (i < len && isJsonWhitespace(rawJson[i] ?? "")) {
+      i += 1;
+    }
+    if (rawJson[i] !== ":") continue;
+    i += 1;
+    while (i < len && isJsonWhitespace(rawJson[i] ?? "")) {
+      i += 1;
+    }
+    if (rawJson[i] === '"') {
+      const valueToken = readJsonString();
+      if (keyToken.value === propertyName) {
+        values.push(valueToken.value);
+      }
+      if (!valueToken.closed) break;
+    }
+  }
+  return values;
+}
+
+function sumChunkLengths(chunks: readonly string[]): number {
+  let total = 0;
+  for (const chunk of chunks) {
+    total += chunk.length;
+  }
+  return total;
+}
+
+function extractToolCandidatePayloads(
   toolName: string,
   args: Record<string, unknown>,
   rawDelta: string,
-): string {
+): string[] {
   const normalizedName = toolName.toLowerCase();
-  if (normalizedName === "write" && typeof args["content"] === "string") {
-    return args["content"];
+  if (normalizedName === "write") {
+    const parsed =
+      typeof args["content"] === "string" && args["content"].length > 0 ? [args["content"]] : [];
+    const streamed = extractJsonStringPropertyValues(rawDelta, "content");
+    return sumChunkLengths(streamed) > sumChunkLengths(parsed) ? streamed : parsed;
   }
   if (normalizedName === "edit") {
-    if (typeof args["newText"] === "string") return args["newText"];
+    const parsed: string[] = [];
+    if (typeof args["newText"] === "string" && args["newText"].length > 0) {
+      parsed.push(args["newText"]);
+    }
     const edits = args["edits"];
     if (Array.isArray(edits)) {
-      const chunks: string[] = [];
       for (const item of edits) {
-        if (isPlainRecord(item) && typeof item["newText"] === "string") {
-          chunks.push(item["newText"]);
+        if (
+          isPlainRecord(item) &&
+          typeof item["newText"] === "string" &&
+          item["newText"].length > 0
+        ) {
+          parsed.push(item["newText"]);
         }
       }
-      if (chunks.length > 0) return chunks.join("\n");
     }
+    const streamed = extractJsonStringPropertyValues(rawDelta, "newText");
+    return sumChunkLengths(streamed) > sumChunkLengths(parsed) ? streamed : parsed;
   }
-  return unescapeJsonStreamPreview(rawDelta);
+  return [];
+}
+
+function hasRepeatedIdenticalEditHunks(args: Record<string, unknown>): boolean {
+  const edits = args["edits"];
+  if (!Array.isArray(edits) || edits.length < 3) return false;
+  const counts = new Map<string, number>();
+  for (const item of edits) {
+    if (!isPlainRecord(item)) continue;
+    const oldText = item["oldText"];
+    const newText = item["newText"];
+    if (typeof oldText !== "string" || typeof newText !== "string") continue;
+    if (newText.trim().length < MIN_DUPLICATE_EDIT_HUNK_CHARS) continue;
+    const key = canonicalSerialize({ oldText, newText });
+    const next = (counts.get(key) ?? 0) + 1;
+    if (next >= 3) return true;
+    counts.set(key, next);
+  }
+  return false;
 }
 
 function detectRepeatingToolSequence(history: readonly string[]): number {
@@ -816,21 +1010,25 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
         if (toolNameLower !== "write" && toolNameLower !== "edit") {
           return null;
         }
-        const payload = extractToolCandidatePayload(
-          block.name,
-          isPlainRecord(block.arguments) ? block.arguments : {},
-          nextRaw,
-        );
+        const argsRecord = isPlainRecord(block.arguments) ? block.arguments : {};
+        const candidates = extractToolCandidatePayloads(block.name, argsRecord, nextRaw);
+        const totalCandidateLength = sumChunkLengths(candidates);
+        const hasDuplicateHunks =
+          toolNameLower === "edit" && hasRepeatedIdenticalEditHunks(argsRecord);
         if (
-          payload.length < 256 ||
-          !shouldCheck(toolCheckpoints, idx, payload.length, interval, eventType === "toolcall_end")
+          (!hasDuplicateHunks && totalCandidateLength < 256) ||
+          !shouldCheck(
+            toolCheckpoints,
+            idx,
+            totalCandidateLength,
+            interval,
+            eventType === "toolcall_end" || hasDuplicateHunks,
+          )
         ) {
           return null;
         }
-        const argsRecord = isPlainRecord(block.arguments) ? block.arguments : {};
         const targetPath = extractPathArg(argsRecord);
-        const tailHit = detectExactTailPeriod(payload, { minPeriod: 64 });
-        if (tailHit !== null) {
+        if (hasDuplicateHunks) {
           return {
             kind: "tool_argument_loop",
             classification: "recoverable-stream",
@@ -838,20 +1036,38 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
             targetContentIndex: idx,
             toolName: block.name,
             targetPath,
-            summary: `tool-arg-period-${tailHit.period}x${tailHit.copies}`,
+            summary: "tool-arg-duplicate-edit-hunk",
           };
         }
-        const lineHit = detectNormalizedLineLoop(payload);
-        if (lineHit !== null) {
-          return {
-            kind: "tool_argument_loop",
-            classification: "recoverable-stream",
-            cleanPrefixLength: null,
-            targetContentIndex: idx,
-            toolName: block.name,
-            targetPath,
-            summary: `tool-arg-${lineHit.summary}`,
-          };
+        for (const chunk of candidates) {
+          if (chunk.length < 256) continue;
+          const tailHit = detectExactTailPeriod(chunk, {
+            minPeriod: 64,
+            requireThreeCopiesBelowPeriod: TOOL_EXACT_THREE_COPY_MAX_PERIOD,
+          });
+          if (tailHit !== null) {
+            return {
+              kind: "tool_argument_loop",
+              classification: "recoverable-stream",
+              cleanPrefixLength: null,
+              targetContentIndex: idx,
+              toolName: block.name,
+              targetPath,
+              summary: `tool-arg-period-${tailHit.period}x${tailHit.copies}`,
+            };
+          }
+          const lineHit = detectNormalizedLineLoop(chunk);
+          if (lineHit !== null) {
+            return {
+              kind: "tool_argument_loop",
+              classification: "recoverable-stream",
+              cleanPrefixLength: null,
+              targetContentIndex: idx,
+              toolName: block.name,
+              targetPath,
+              summary: `tool-arg-${lineHit.summary}`,
+            };
+          }
         }
       }
 
@@ -863,7 +1079,10 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
 
       if (toolKey === "write" && typeof input.args["content"] === "string") {
         const content = input.args["content"];
-        const tailHit = detectExactTailPeriod(content, { minPeriod: 64 });
+        const tailHit = detectExactTailPeriod(content, {
+          minPeriod: 64,
+          requireThreeCopiesBelowPeriod: TOOL_EXACT_THREE_COPY_MAX_PERIOD,
+        });
         const lineHit = tailHit === null ? detectNormalizedLineLoop(content) : null;
         if (tailHit !== null || lineHit !== null) {
           return {

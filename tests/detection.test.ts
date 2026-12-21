@@ -1,12 +1,37 @@
+import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
+  createLoopDetectionEngine,
   detectConceptBlockCycle,
   detectExactTailPeriod,
   detectNormalizedLineLoop,
+  extractJsonStringPropertyValues,
   normalizeCodeOrProseLine,
   parseExternalDetectionPayload,
   unescapeJsonStreamPreview,
 } from "../src/loop-detection-engine.ts";
+
+const EMPTY_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+function makeToolCallAssistantMessage(name: string, args: JsonObject): AssistantMessage {
+  return {
+    role: "assistant",
+    api: "mock-stream",
+    provider: "mock-fw",
+    model: "deepseek-v4p1-flash-1214-ultrafast",
+    usage: EMPTY_USAGE,
+    stopReason: "toolUse",
+    timestamp: 1,
+    content: [{ type: "toolCall", id: "call-1", name, arguments: args }],
+  };
+}
 
 describe("Standalone loop detection engine", () => {
   it("detects exact repeating tails and preserves the clean prefix offset", () => {
@@ -60,6 +85,15 @@ describe("Standalone loop detection engine", () => {
     );
   });
 
+  it("extracts only matching JSON property values from partial streaming edit JSON", () => {
+    const partial =
+      '{"path":"src/a.ts","edits":[{"oldText":"const fake = {\\"newText\\": \\"ignored\\"};\\nold1","newText":"new1\\nline2\\u0021"},{"oldText":"old2","newText":"new3\\npartial';
+    expect(extractJsonStringPropertyValues(partial, "newText")).toEqual([
+      "new1\nline2!",
+      "new3\npartial",
+    ]);
+  });
+
   it("validates external synthetic detection payloads and rejects malformed input", () => {
     const base = {
       kind: "thinking_cycle",
@@ -99,5 +133,220 @@ describe("Standalone loop detection engine", () => {
     expect(parseExternalDetectionPayload({ ...base, kind: "invalid" })).toBeNull();
     expect(parseExternalDetectionPayload({ ...base, sessionId: "" })).toBeNull();
     expect(parseExternalDetectionPayload({ ...base, turnIndex: -1 })).toBeNull();
+  });
+
+  it("ignores shared 3-line idioms across sibling switch cases, class methods, and interpolations", () => {
+    const cases = [
+      { kind: "navigate", call: "session.navigate(input.tabId, input.url)" },
+      { kind: "click", call: "session.clickElement(input.tabId, input.fieldId)" },
+      { kind: "fill", call: "session.fillField(input.tabId, input.fieldId, input.value)" },
+      { kind: "check", call: "session.setChecked(input.tabId, input.fieldId, input.checked)" },
+      { kind: "select", call: "session.selectOption(input.tabId, input.fieldId, input.option)" },
+      { kind: "upload", call: "session.uploadFile(input.tabId, input.fieldId, input.filePath)" },
+    ];
+    const switchText = `${cases
+      .map((entry) =>
+        [
+          `case "${entry.kind}": {`,
+          `  const request = this.browserOperationRequest({ action: "${entry.kind}", tabId: input.tabId });`,
+          `  await this.runBrowserOperation(request, async () => {`,
+          `    const outcome = await ${entry.call};`,
+          '    if (outcome.kind !== "ok") {',
+          "      throw browserBlockedError(outcome.reason, outcome.message);",
+          "    }",
+          "  });",
+          "  return;",
+          "}",
+        ].join("\n"),
+      )
+      .join("\n")}\n`;
+    expect(detectNormalizedLineLoop(switchText)).toBeNull();
+
+    const methods = [
+      { name: "openLocalTab", sig: "url: string", call: "openLocalTab(url)" },
+      { name: "fillField", sig: "request: FormFillRequest", call: "fillField(request)" },
+      { name: "uploadFile", sig: "request: FileUploadRequest", call: "uploadFile(request)" },
+      { name: "setChecked", sig: "request: FormCheckRequest", call: "setChecked(request)" },
+      { name: "selectOption", sig: "request: FormSelectRequest", call: "selectOption(request)" },
+    ];
+    const classText = `${methods
+      .map((method) =>
+        [
+          `async ${method.name}(${method.sig}): Promise<BrowserOutcome> {`,
+          "  const stopped = this.runningBlock();",
+          "  if (stopped !== null) {",
+          "    return this.blocked(stopped);",
+          "  }",
+          "  try {",
+          `    await this.options.driver.${method.call};`,
+          '    return { kind: "ok" };',
+          "  } catch (error) {",
+          "    return this.inputFailure(error);",
+          "  }",
+          "}",
+        ].join("\n"),
+      )
+      .join("\n")}\n`;
+    expect(detectNormalizedLineLoop(classText)).toBeNull();
+
+    const animVars = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    const remotionText = `${animVars
+      .map((name, idx) =>
+        [
+          `const ${name} = interpolate(frame, [${idx * 10}, ${idx * 10 + 18}], [0, 1], {`,
+          '  extrapolateLeft: "clamp",',
+          '  extrapolateRight: "clamp",',
+          "  easing: Easing.bezier(0.16, 1, 0.3, 1),",
+          "});",
+        ].join("\n"),
+      )
+      .join("\n")}\n`;
+    expect(detectNormalizedLineLoop(remotionText)).toBeNull();
+  });
+
+  it("still detects 5-episode drifting loops and 20-line contiguous cycles", () => {
+    const repeatedEditBlock = [
+      "<edit>",
+      "<path>/workspace/project/native/src/ipc/json.rs</path>",
+      "<edits>",
+      '<oldText>JsonValue::Object(BTreeMap::from([("flag", JsonValue::Bool(true))]))</oldText>',
+      '<newText>JsonValue::Object(BTreeMap::from([("flag", JsonValue::Bool(false))]))</newText>',
+      "<description>Update the JSON flag serialization fixture entry carefully.</description>",
+      "<verify>cargo test --workspace --locked ipc::json::tests::roundtrip</verify>",
+      "<note>Keep key ordering deterministic across every test assertion.</note>",
+      "<context>Existing roundtrip coverage checks booleans, numbers, and strings.</context>",
+      "<scope>Single unit test fixture block inside json.rs module.</scope>",
+      "<expected>All existing serialization roundtrip tests continue passing.</expected>",
+      "<retry>Apply the replacement directly without rewriting the whole file.</retry>",
+      "</edits>",
+      "</edit>",
+    ].join("\n");
+    const transitions = [
+      "Let me emit the edit call now.",
+      "Now applying the edit call directly.",
+      "Sending the edit payload once more.",
+      "Issuing the exact edit call again.",
+      "Retrying the edit call right now.",
+    ];
+    const driftingLoop = `${transitions
+      .map((line) => `${line}\n${repeatedEditBlock}`)
+      .join("\n")}\n`;
+    const shingleHit = detectNormalizedLineLoop(driftingLoop);
+    expect(shingleHit?.summary).toBe("line-shingle-3");
+
+    const twentyLineUnit = Array.from(
+      { length: 20 },
+      (_, idx) => `const repeatedPipelineStage${idx} = executeStage(${idx}, payload);`,
+    ).join("\n");
+    const cycleHit = detectNormalizedLineLoop(`${`${twentyLineUnit}\n`.repeat(3)}`);
+    expect(cycleHit?.summary).toBe("line-cycle-20");
+  });
+
+  it("handles multi-hunk edit streaming, 3-copy tool thresholds, and duplicate edit hunks", () => {
+    const engine = createLoopDetectionEngine();
+    const hunks = ["openTab", "closeTab", "activateTab", "navigate", "reloadTab"].map(
+      (methodName) => ({
+        oldText: [
+          `async ${methodName}(tabId: string): Promise<BrowserOutcome> {`,
+          "  const stopped = this.runningBlock();",
+          "  if (stopped !== null) {",
+          "    return this.blocked(stopped);",
+          "  }",
+          `  await this.driver.${methodName}(tabId);`,
+          '  return { kind: "ok" };',
+          "}",
+        ].join("\n"),
+        newText: [
+          `async ${methodName}(tabId: string): Promise<BrowserOutcome> {`,
+          "  const disabled = this.inputEnabledBlock();",
+          "  if (disabled !== null) {",
+          "    return disabled;",
+          "  }",
+          "  const stopped = this.runningBlock();",
+          "  if (stopped !== null) {",
+          "    return this.blocked(stopped);",
+          "  }",
+          `  await this.driver.${methodName}(tabId);`,
+          '  return { kind: "ok" };',
+          "}",
+        ].join("\n"),
+      }),
+    );
+    const rawMultiHunkDelta = JSON.stringify({ path: "src/browser/session.ts", edits: hunks });
+    const multiHunkHit = engine.inspectStreamingUpdate({
+      message: makeToolCallAssistantMessage("edit", {}),
+      assistantEventType: "toolcall_end",
+      contentIndex: 0,
+      delta: rawMultiHunkDelta,
+      intervalChars: 128,
+    });
+    expect(multiHunkHit).toBeNull();
+
+    const engineTwoCopies = createLoopDetectionEngine();
+    const repeatedLine =
+      "await recordPassingFilesystemReview(ctl, workspace.integrationPath, REVIEW_SCOPE_FINAL_ARTIFACT);\n";
+    const prefix =
+      "export async function finalizeFixture(ctl: Controller, workspace: Workspace): Promise<void> {\n";
+    const twoCopyHit = engineTwoCopies.inspectStreamingUpdate({
+      message: makeToolCallAssistantMessage("write", {
+        path: "src/verify.ts",
+        content: prefix + repeatedLine.repeat(2),
+      }),
+      assistantEventType: "toolcall_end",
+      contentIndex: 0,
+      intervalChars: 128,
+    });
+    expect(twoCopyHit).toBeNull();
+
+    const engineThreeCopies = createLoopDetectionEngine();
+    const threeCopyHit = engineThreeCopies.inspectStreamingUpdate({
+      message: makeToolCallAssistantMessage("write", {
+        path: "src/verify.ts",
+        content: prefix + repeatedLine.repeat(3),
+      }),
+      assistantEventType: "toolcall_end",
+      contentIndex: 0,
+      intervalChars: 128,
+    });
+    expect(threeCopyHit?.kind).toBe("tool_argument_loop");
+
+    const engineDupHunks = createLoopDetectionEngine();
+    const duplicateHunk = {
+      oldText: "export const staleValue = 'previous-implementation-setting';",
+      newText: "export const nextValue = 'updated-implementation-setting';",
+    };
+    const dupHunkHit = engineDupHunks.inspectStreamingUpdate({
+      message: makeToolCallAssistantMessage("edit", {
+        path: "src/config.ts",
+        edits: [duplicateHunk, duplicateHunk, duplicateHunk],
+      }),
+      assistantEventType: "toolcall_end",
+      contentIndex: 0,
+      intervalChars: 128,
+    });
+    expect(dupHunkHit?.kind).toBe("tool_argument_loop");
+  });
+
+  it("ignores structured Markdown PR summaries and tables while catching DSML anchor loops", () => {
+    const prSummaries = [
+      "### `/workspace/packages/example-app.worktrees/feat-package-install-check` (PR 02)\n- `a1b2c3d` feat(integrity): refuse startup on untrusted binary checksum",
+      "### `/workspace/packages/example-app.worktrees/feat-extension-ipc-channel` (PR 03)\n- `d4e5f6a` feat(ipc): add ndjson protocol with heartbeat supervision",
+      "### `/workspace/packages/example-app.worktrees/feat-audio-pipeline-verify` (PR 04)\n- `98a7b6c` feat(audio): add streaming vad and local speech synthesis",
+    ].join("\n\n");
+    expect(detectConceptBlockCycle(prSummaries)).toBeNull();
+
+    const tables = [
+      "| # | Feature | Evidence |\n|---|---------|----------|\n| A1 | Background execution | `delegate` always awaits handle promise |",
+      "| # | Feature | Evidence |\n|---|---------|----------|\n| B1 | Cost budget stop | `modelPricing` only estimates display cost |",
+      "| # | Feature | Evidence |\n|---|---------|----------|\n| C1 | Declarative chain | `/chain` passes previous output forward |",
+    ].join("\n\n");
+    expect(detectConceptBlockCycle(tables)).toBeNull();
+
+    const dsmlLoop = [
+      '<｜DSML｜ invoke name="bash">\n<｜DSML｜ parameter name="command" string="true">cd /workspace/example-app && git status --short && git diff --stat</｜DSML｜ parameter>\n</｜DSML｜ invoke>',
+      '<｜DSML｜ invoke name="bash">\n<｜DSML｜ parameter name="command" string="true">cd /workspace/example-app && git status --short && git diff --stat</｜DSML｜ parameter>\n</｜DSML｜ invoke>',
+      '<｜DSML｜ invoke name="bash">\n<｜DSML｜ parameter name="command" string="true">cd /workspace/example-app && git status --short && git diff --stat</｜DSML｜ parameter>\n</｜DSML｜ invoke>',
+    ].join("\n\n");
+    expect(detectConceptBlockCycle(dsmlLoop)?.summary).toBe("paragraph-anchor-cycle");
   });
 });

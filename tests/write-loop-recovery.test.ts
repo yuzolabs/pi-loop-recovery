@@ -336,4 +336,82 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
     expect(executeSpy).toHaveBeenCalledTimes(1);
     expect(harness.providerRequests).toHaveLength(2);
   });
+
+  it("allows drafting and editing a 6-case switch statement with shared error handling", async () => {
+    const executeSpy = vi.fn(async () => ({
+      content: [{ type: "text" as const, text: "edited browserAct" }],
+      details: undefined,
+    }));
+    const editTool: ToolDefinition = {
+      name: "edit",
+      label: "edit",
+      description: "Mock edit tool",
+      parameters: Type.Object({
+        path: Type.String(),
+        oldText: Type.String(),
+        newText: Type.String(),
+      }),
+      execute: executeSpy,
+    };
+    const cases = [
+      { kind: "navigate", call: "session.navigate(input.tabId, input.url)" },
+      { kind: "click", call: "session.clickElement(input.tabId, input.fieldId)" },
+      { kind: "fill", call: "session.fillField(input.tabId, input.fieldId, input.value)" },
+      { kind: "check", call: "session.setChecked(input.tabId, input.fieldId, input.checked)" },
+      { kind: "select", call: "session.selectOption(input.tabId, input.fieldId, input.option)" },
+      { kind: "upload", call: "session.uploadFile(input.tabId, input.fieldId, input.filePath)" },
+    ];
+    const switchSource = [
+      "async browserAct(input: BrowserActInput): Promise<void> {",
+      "  switch (input.kind) {",
+      ...cases.flatMap((entry) => [
+        `    case "${entry.kind}": {`,
+        `      const request = this.browserOperationRequest({ action: "${entry.kind}", tabId: input.tabId });`,
+        `      await this.runBrowserOperation(request, async () => {`,
+        `        const outcome = await ${entry.call};`,
+        '        if (outcome.kind !== "ok") {',
+        "          throw browserBlockedError(outcome.reason, outcome.message);",
+        "        }",
+        "      });",
+        "      return;",
+        "    }",
+      ]),
+      "  }",
+      "}",
+    ].join("\n");
+
+    harness = await createPiSessionHarness({
+      customTools: [editTool],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: { recovery: { delayMs: 0 } },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1
+          ? {
+              kind: "tool-call",
+              toolName: "edit",
+              thinking: `Drafting the 6-case browserAct update before applying the edit:\n${switchSource}\n`,
+              args: {
+                path: "src/runtime/browser-controller.ts",
+                oldText: "async browserAct(): Promise<void> {}",
+                newText: switchSource,
+              },
+              toolCallId: "edit-browser-act",
+            }
+          : { kind: "text", text: "browserAct updated." },
+    });
+
+    await harness.session.prompt("Update browserAct switch cases");
+    await harness.waitForSettledIdle();
+
+    expect(executeSpy).toHaveBeenCalledTimes(1);
+    expect(harness.providerRequests).toHaveLength(2);
+    const history = harness.session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "custom" && entry.customType === "loop-recovery:history");
+    expect(history).toHaveLength(0);
+  });
 });

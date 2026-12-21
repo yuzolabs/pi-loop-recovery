@@ -82,7 +82,7 @@ jobs:
           uv sync --locked --group dev
           uv run --no-sync prek --version
       - name: Test Dependabot auto-merge guards
-        run: bun run test
+        run: bun run test:workflows
 
   quality:
     name: quality

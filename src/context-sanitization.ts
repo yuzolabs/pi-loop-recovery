@@ -93,7 +93,7 @@ function sanitizeAssistantMessage(
     }
 
     if (block.type === "toolCall") {
-      if (isTaintedAborted && !completedToolCallIds.has(block.id)) {
+      if (message.stopReason === "aborted" && !completedToolCallIds.has(block.id)) {
         modified = true;
         continue;
       }

@@ -167,7 +167,12 @@ export function parseLoopRecoveryConfig(
       context.removeRecoveryMessages = contextRaw["removeRecoveryMessages"];
     }
     if (typeof contextRaw["preserveToolResults"] === "boolean") {
-      context.preserveToolResults = contextRaw["preserveToolResults"];
+      if (!contextRaw["preserveToolResults"]) {
+        warnings.push(
+          "Ignored unsafe context.preserveToolResults=false: completed tool results are always preserved.",
+        );
+      }
+      context.preserveToolResults = true;
     }
     if (Object.keys(context).length > 0) out.context = context;
   }
@@ -222,7 +227,12 @@ export function parseLoopRecoveryConfig(
     const logging: NonNullable<PartialLoopRecoveryConfig["logging"]> = {};
     if (typeof loggingRaw["enabled"] === "boolean") logging.enabled = loggingRaw["enabled"];
     if (typeof loggingRaw["includeContent"] === "boolean") {
-      logging.includeContent = loggingRaw["includeContent"];
+      if (loggingRaw["includeContent"]) {
+        warnings.push(
+          "Ignored unsafe logging.includeContent=true: conversation and thinking content are never persisted.",
+        );
+      }
+      logging.includeContent = false;
     }
     if (Object.keys(logging).length > 0) out.logging = logging;
   }
@@ -304,8 +314,7 @@ function mergePartialConfig(
       removeLoopMessages: override.context?.removeLoopMessages ?? base.context.removeLoopMessages,
       removeRecoveryMessages:
         override.context?.removeRecoveryMessages ?? base.context.removeRecoveryMessages,
-      preserveToolResults:
-        override.context?.preserveToolResults ?? base.context.preserveToolResults,
+      preserveToolResults: true,
     },
     fallback: {
       enabled: override.fallback?.enabled ?? base.fallback.enabled,
@@ -329,7 +338,7 @@ function mergePartialConfig(
     },
     logging: {
       enabled: override.logging?.enabled ?? base.logging.enabled,
-      includeContent: override.logging?.includeContent ?? base.logging.includeContent,
+      includeContent: false,
     },
   };
 }

@@ -10,7 +10,7 @@ describe("parseLoopPoliceDetectionPayload", () => {
       name: "DeepSeek V4.1 Flash",
       provider: "fireworks",
     },
-    sessionId: "01a2986c-88e3-749a-8070-038928cbeb02",
+    sessionId: "00000000-0000-7000-8000-000000000001",
     sessionFile: "/tmp/session.jsonl",
     cwd: "/repo",
     turnIndex: 3,
@@ -24,7 +24,7 @@ describe("parseLoopPoliceDetectionPayload", () => {
       expect(parsed).not.toBeNull();
       expect(parsed?.classification).toBe("recoverable-stream");
       expect(parsed?.dedupeKey).toBe(
-        `01a2986c-88e3-749a-8070-038928cbeb02:3:${event}:2026-12-21T12:00:00.000Z`,
+        `00000000-0000-7000-8000-000000000001:3:${event}:2026-12-21T12:00:00.000Z`,
       );
     }
   });

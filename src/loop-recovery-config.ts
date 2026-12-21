@@ -15,8 +15,11 @@ export const LOOP_RECOVERY_CONFIG_FILENAME = "loop-recovery.json";
 export const DEFAULT_LOOP_RECOVERY_CONFIG: EffectiveRecoveryConfig = {
   enabled: true,
   detection: {
-    source: "loop-police",
+    source: "builtin",
     includePostTurnLoops: false,
+    streamCheckIntervalChars: 384,
+    maxWriteSamePathConsecutive: 3,
+    maxSameFileReads: 8,
   },
   recovery: {
     maxConsecutiveAttempts: 3,
@@ -110,9 +113,23 @@ export function parseLoopRecoveryConfig(
   const detectionRaw = raw["detection"];
   if (isPlainRecord(detectionRaw)) {
     const detection: NonNullable<PartialLoopRecoveryConfig["detection"]> = {};
-    if (detectionRaw["source"] === "loop-police") detection.source = "loop-police";
+    if (typeof detectionRaw["source"] === "string") {
+      if (detectionRaw["source"] !== "builtin") {
+        warnings.push("Coerced unsupported detection.source to 'builtin'.");
+      }
+      detection.source = "builtin";
+    }
     if (typeof detectionRaw["includePostTurnLoops"] === "boolean") {
       detection.includePostTurnLoops = detectionRaw["includePostTurnLoops"];
+    }
+    if (isPositiveInt(detectionRaw["streamCheckIntervalChars"])) {
+      detection.streamCheckIntervalChars = detectionRaw["streamCheckIntervalChars"];
+    }
+    if (isPositiveInt(detectionRaw["maxWriteSamePathConsecutive"])) {
+      detection.maxWriteSamePathConsecutive = detectionRaw["maxWriteSamePathConsecutive"];
+    }
+    if (isPositiveInt(detectionRaw["maxSameFileReads"])) {
+      detection.maxSameFileReads = detectionRaw["maxSameFileReads"];
     }
     if (Object.keys(detection).length > 0) out.detection = detection;
   }
@@ -291,9 +308,15 @@ function mergePartialConfig(
   return {
     enabled: override.enabled ?? base.enabled,
     detection: {
-      source: override.detection?.source ?? base.detection.source,
+      source: "builtin",
       includePostTurnLoops:
         override.detection?.includePostTurnLoops ?? base.detection.includePostTurnLoops,
+      streamCheckIntervalChars:
+        override.detection?.streamCheckIntervalChars ?? base.detection.streamCheckIntervalChars,
+      maxWriteSamePathConsecutive:
+        override.detection?.maxWriteSamePathConsecutive ??
+        base.detection.maxWriteSamePathConsecutive,
+      maxSameFileReads: override.detection?.maxSameFileReads ?? base.detection.maxSameFileReads,
     },
     recovery: {
       maxConsecutiveAttempts:

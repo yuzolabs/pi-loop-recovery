@@ -6,8 +6,11 @@ import type {
   RegisteredCommand,
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
-import { sanitizeLoopContextMessages } from "../src/context-sanitization.ts";
-import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import {
+  LOOP_RECOVERY_TRUNCATION_MARKER,
+  sanitizeLoopContextMessages,
+} from "../src/context-sanitization.ts";
+import { LOOP_RECOVERY_DETECTION_CHANNEL } from "../src/loop-detection-engine.ts";
 import {
   DEFAULT_LOOP_RECOVERY_CONFIG,
   parseLoopRecoveryConfig,
@@ -48,21 +51,19 @@ const FALLBACK_MODEL = {
 };
 
 function makeDetection(overrides: {
-  event?: string;
+  kind?: string;
   sessionId?: string;
   timestamp?: string;
   turnIndex?: number;
 }) {
   return {
-    event: overrides.event ?? "semantic_loop",
+    kind: overrides.kind ?? "thinking_cycle",
     timestamp: overrides.timestamp ?? "2026-12-21T13:00:00.000Z",
     model: PRIMARY_MODEL,
     sessionId: overrides.sessionId ?? "reg-session",
-    sessionFile: null,
-    cwd: process.cwd(),
     turnIndex: overrides.turnIndex ?? 0,
     consecutiveLoops: 1,
-    details: {},
+    summary: "reg-test",
   };
 }
 
@@ -215,7 +216,7 @@ function createRuntimeRig(options?: {
 }
 
 describe("Security and correctness regression coverage", () => {
-  it("strips incomplete toolCall and DOOM LOOP REASONING marker on pre-extension aborted messages", () => {
+  it("strips incomplete toolCall and truncation marker on pre-existing aborted messages", () => {
     const completedResult: ToolResultMessage = {
       role: "toolResult",
       toolCallId: "done-1",
@@ -237,7 +238,7 @@ describe("Security and correctness regression coverage", () => {
         { type: "toolCall", id: "orphan-2", name: "edit", arguments: { path: "b.ts" } },
         {
           type: "text",
-          text: "[DOOM LOOP REASONING — removed from model context by loop-police.]",
+          text: LOOP_RECOVERY_TRUNCATION_MARKER,
         },
       ],
     };
@@ -257,12 +258,12 @@ describe("Security and correctness regression coverage", () => {
     ]);
   });
 
-  it("records excludedAssistantTimestamps even when loop-recovery loads before loop-police", async () => {
+  it("records excludedAssistantTimestamps even when detection arrives after message_end", async () => {
     const rig = createRuntimeRig({
       configOverrides: { recovery: { delayMs: 0 } },
     });
     rig.mockPi.on("message_end", () => {
-      rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+      rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
     });
 
     await rig.emit("session_start");
@@ -304,7 +305,7 @@ describe("Security and correctness regression coverage", () => {
     });
 
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
     const settledPromise = rig.emit("agent_settled", { aborted: true });
     rig.sendTerminal("\x1b");
     resolveSwitch?.(true);
@@ -336,7 +337,7 @@ describe("Security and correctness regression coverage", () => {
     });
 
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
     await rig.emit("agent_settled", { aborted: true });
 
     expect(rig.notifications.some((n) => n.message.includes("auth failed"))).toBe(true);
@@ -379,7 +380,7 @@ describe("Security and correctness regression coverage", () => {
     });
 
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
     await rig.emit("agent_settled", { aborted: true });
 
     expect(rig.sendMessage).not.toHaveBeenCalled();
@@ -402,7 +403,7 @@ describe("Security and correctness regression coverage", () => {
     });
 
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
     await rig.emit("agent_settled", { aborted: true });
     expect(rig.compact).toHaveBeenCalledTimes(1);
 
@@ -422,7 +423,10 @@ describe("Security and correctness regression coverage", () => {
     });
 
     await rig.emit("session_start");
-    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({ event: "stagnation" }));
+    rig.mockPi.events.emit(
+      LOOP_RECOVERY_DETECTION_CHANNEL,
+      makeDetection({ kind: "reasoning_stagnation" }),
+    );
     await rig.emit("tool_execution_end", {
       toolCallId: "read-1",
       toolName: "read",
@@ -433,8 +437,8 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).not.toHaveBeenCalled();
 
     rig.mockPi.events.emit(
-      LOOP_POLICE_DETECTION_CHANNEL,
-      makeDetection({ event: "semantic_loop", timestamp: "2026-12-21T13:01:00.000Z" }),
+      LOOP_RECOVERY_DETECTION_CHANNEL,
+      makeDetection({ kind: "thinking_cycle", timestamp: "2026-12-21T13:01:00.000Z" }),
     );
     await rig.emit("agent_settled", { aborted: true });
     expect(rig.sendMessage).toHaveBeenCalledTimes(1);
@@ -483,7 +487,7 @@ describe("Security and correctness regression coverage", () => {
 
     await rig.emit("session_start");
     rig.mockPi.events.emit(
-      LOOP_POLICE_DETECTION_CHANNEL,
+      LOOP_RECOVERY_DETECTION_CHANNEL,
       makeDetection({ sessionId: "other-session" }),
     );
     await rig.emit("agent_settled", { aborted: true });
@@ -498,7 +502,7 @@ describe("Security and correctness regression coverage", () => {
         sessionId: "reg-session",
         provider: "mock-fw",
         modelId: PRIMARY_MODEL.id,
-        loopEvent: "semantic_loop",
+        loopEvent: "thinking_cycle",
         strategy: "clean-resume",
         attemptNumber: 1,
         recoveryDelayMs: 0,
@@ -536,7 +540,7 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).toHaveBeenCalledTimes(1);
 
     rig.mockPi.events.emit(
-      LOOP_POLICE_DETECTION_CHANNEL,
+      LOOP_RECOVERY_DETECTION_CHANNEL,
       makeDetection({ timestamp: "2026-12-21T13:02:00.000Z" }),
     );
     await rig.emit("agent_settled", { aborted: true });
@@ -598,7 +602,7 @@ describe("Security and correctness regression coverage", () => {
     const parsedHistory = parsePersistedHistoryRecord({
       timestamp: "2026-12-21T13:00:00.000Z",
       sessionId: "reg-session",
-      loopEvent: "semantic_loop",
+      loopEvent: "thinking_cycle",
       strategy: "clean-resume",
       outcome: "resumed",
       attemptNumber: Number.NaN,

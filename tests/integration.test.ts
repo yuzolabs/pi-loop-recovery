@@ -4,7 +4,8 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
-import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import { LOOP_RECOVERY_TRUNCATION_MARKER } from "../src/context-sanitization.ts";
+import { LOOP_RECOVERY_DETECTION_CHANNEL } from "../src/loop-detection-engine.ts";
 import {
   LOOP_RECOVERY_MESSAGE_TYPE,
   registerLoopRecoveryExtension,
@@ -60,8 +61,8 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
 
     expect(harness.providerRequests).toHaveLength(2);
     const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
-    expect(secondWire).not.toContain("THINKING LOOP");
-    expect(secondWire).not.toContain("loop-police");
+    expect(secondWire).not.toContain("We need to inspect the configuration schema");
+    expect(secondWire).not.toContain(LOOP_RECOVERY_TRUNCATION_MARKER);
     expect(secondWire).toContain("Continue the unfinished task from the last completed action.");
   });
 
@@ -80,7 +81,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
 
     expect(harness.providerRequests).toHaveLength(2);
     const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
-    expect(secondWire).not.toContain("SEMANTIC LOOP");
+    expect(secondWire).not.toContain("configuration parser implementation");
     expect(secondWire).toContain("Continue the unfinished task from the last completed action.");
   });
 
@@ -102,7 +103,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(harness.providerRequests).toHaveLength(2);
     const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
     expect(secondWire).toContain("Step 1 verified cleanly.");
-    expect(secondWire).not.toContain("OUTPUT LOOP");
+    expect(secondWire).not.toContain("repeats this exact status sentence");
   });
 
   it("T04: preserves clean prefix and removes repeated paragraphs on Semantic Output Loop", async () => {
@@ -123,7 +124,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(harness.providerRequests).toHaveLength(2);
     const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
     expect(secondWire).toContain("Analysis phase finished.");
-    expect(secondWire).not.toContain("SEMANTIC OUTPUT LOOP");
+    expect(secondWire).not.toContain("once more");
   });
 
   it("T05: does not auto-resume after user abort", async () => {
@@ -154,14 +155,9 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
   });
 
   it("T06: skips auto-resume when another extension already resumed during settlement", async () => {
-    let sawDetection = false;
     const competingExtension = (pi: ExtensionAPI) => {
-      pi.events.on(LOOP_POLICE_DETECTION_CHANNEL, () => {
-        sawDetection = true;
-      });
       pi.on("agent_settled", (event) => {
-        if (sawDetection && event.aborted) {
-          sawDetection = false;
+        if (event.aborted) {
           pi.sendMessage(
             {
               customType: "other-recovery",
@@ -200,7 +196,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
   it("T07: deduplicates repeated identical detection payloads into at most one resume", async () => {
     let extPi: ExtensionAPI | undefined;
     harness = await createPiSessionHarness({
-      loadLoopPolice: false,
       extensionFactories: [
         (pi) => {
           extPi = pi;
@@ -212,21 +207,19 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     });
 
     const dupPayload = {
-      event: "semantic_loop",
+      kind: "thinking_cycle",
       timestamp: "2026-12-21T12:00:00.000Z",
       model: { id: "deepseek-v4p1-flash-1214-ultrafast", name: "Mock", provider: "mock-fw" },
       sessionId: harness.session.sessionManager.getSessionId(),
-      sessionFile: null,
-      cwd: harness.cwd,
       turnIndex: 0,
       consecutiveLoops: 1,
-      details: { stream: "thinking", kind: "semantic" },
+      summary: "dup-check",
     };
 
     const promptPromise = harness.session.prompt("Run T07");
     await new Promise((r) => setTimeout(r, 20));
-    extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, dupPayload);
-    extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, dupPayload);
+    extPi?.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, dupPayload);
+    extPi?.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, dupPayload);
     await harness.session.abort();
     await promptPromise;
     await harness.waitForSettledIdle();
@@ -340,7 +333,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(harness.providerRequests).toHaveLength(3);
     const thirdWire = JSON.stringify(harness.providerRequests[2]?.messages ?? []);
     expect(thirdWire).toContain("Successfully edited src/app.ts");
-    expect(thirdWire).not.toContain("SEMANTIC LOOP");
+    expect(thirdWire).not.toContain("configuration parser implementation");
   });
 
   it("T12: does not reset consecutive retry budget on repeated identical file reads", async () => {
@@ -410,15 +403,14 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     });
 
     harness = await createPiSessionHarness({
-      loadLoopPolice: false,
       customTools: [slowTool],
       extensionFactories: [
         (pi) => {
           extPi = pi;
           registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } });
           pi.on("tool_execution_start", () => {
-            extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
-              event: "semantic_loop",
+            extPi?.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, {
+              kind: "thinking_cycle",
               timestamp: "2026-12-21T12:10:00.000Z",
               model: {
                 id: "deepseek-v4p1-flash-1214-ultrafast",
@@ -426,11 +418,9 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
                 provider: "mock-fw",
               },
               sessionId: harness?.session.sessionManager.getSessionId() ?? "s",
-              sessionFile: null,
-              cwd: harness?.cwd ?? "",
               turnIndex: 0,
               consecutiveLoops: 1,
-              details: {},
+              summary: "t13-check",
             });
           });
         },
@@ -575,7 +565,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     await harness.waitForSettledIdle();
     expect(harness.providerRequests).toHaveLength(1);
     const wire = JSON.stringify(harness.providerRequests[0]?.messages ?? []);
-    expect(wire).not.toContain("THINKING LOOP");
+    expect(wire).not.toContain("We need to inspect the configuration schema");
   });
 
   it("T18: keeps clean blocks and tool structures when multiple thinking and output blocks exist", async () => {
@@ -589,7 +579,7 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
           return {
             kind: "text",
             thinking: "Initial clean plan.",
-            text: "Part 1 done.\n\n[OUTPUT LOOP — truncated by loop-police]",
+            text: `Part 1 done.\n\n${LOOP_RECOVERY_TRUNCATION_MARKER}`,
             extraTextBlocks: ["Part 2 clean."],
           };
         }
@@ -605,6 +595,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(secondWire).toContain("Initial clean plan.");
     expect(secondWire).toContain("Part 1 done.");
     expect(secondWire).toContain("Part 2 clean.");
-    expect(secondWire).not.toContain("OUTPUT LOOP — truncated by loop-police");
+    expect(secondWire).not.toContain(LOOP_RECOVERY_TRUNCATION_MARKER);
   });
 });

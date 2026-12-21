@@ -3,6 +3,7 @@ import {
   assertNever,
   type EffectiveRecoveryConfig,
   type FallbackTarget,
+  type LoopKind,
   type ModelDescriptor,
   type RecoveryStrategyId,
   type RetryBudgetState,
@@ -20,8 +21,30 @@ const STRATEGY_PROMPTS: Record<RecoveryStrategyId, string> = {
     "Continue the unfinished task using the completed tool results. Take the next concrete step directly.",
 };
 
-export function getRecoveryPromptForStrategy(strategy: RecoveryStrategyId): string {
-  return STRATEGY_PROMPTS[strategy];
+const WRITE_LOOP_GUIDANCE =
+  "Do not write the entire file in one large write call. If the file already exists, read the needed lines and apply small targeted edit calls; if creating a new file, write a minimal skeleton first and add sections incrementally with edit.";
+
+function isWriteRelatedLoop(
+  loopKind: LoopKind | undefined,
+  loopToolName: string | undefined,
+): boolean {
+  return (
+    loopKind === "tool_argument_loop" ||
+    loopKind === "truncated_write_loop" ||
+    loopKind === "write_churn_loop" ||
+    loopToolName?.toLowerCase() === "write"
+  );
+}
+
+export function getRecoveryPromptForStrategy(
+  strategy: RecoveryStrategyId,
+  context?: { loopKind?: LoopKind | undefined; loopToolName?: string | undefined },
+): string {
+  const base = STRATEGY_PROMPTS[strategy];
+  if (isWriteRelatedLoop(context?.loopKind, context?.loopToolName)) {
+    return `${base}\n${WRITE_LOOP_GUIDANCE}`;
+  }
+  return base;
 }
 
 export function stepDownThinkingLevel(
@@ -85,6 +108,8 @@ export function selectNextRecoveryAction(input: {
   hasUncertainSideEffects: boolean;
   fallbackAlreadyActive: boolean;
   nowMs: number;
+  loopKind?: LoopKind | undefined;
+  loopToolName?: string | undefined;
 }): SelectedRecoveryAction {
   if (input.hasUncertainSideEffects) {
     return {
@@ -92,6 +117,11 @@ export function selectNextRecoveryAction(input: {
       reason: "Uncertain tool execution outcome detected; refusing unsafe auto-resume.",
     };
   }
+
+  const promptContext = {
+    loopKind: input.loopKind,
+    loopToolName: input.loopToolName,
+  };
 
   const fallbackTarget = getConfiguredFallbackTarget(input.config);
   const canSwitchToFallback =
@@ -121,7 +151,7 @@ export function selectNextRecoveryAction(input: {
         kind: "recover",
         strategy: "model-fallback",
         level: 4,
-        prompt: getRecoveryPromptForStrategy("model-fallback"),
+        prompt: getRecoveryPromptForStrategy("model-fallback", promptContext),
         stepDownThinkingLevel: undefined,
         fallbackTarget,
       };
@@ -135,7 +165,7 @@ export function selectNextRecoveryAction(input: {
       kind: "recover",
       strategy: "model-fallback",
       level: 4,
-      prompt: getRecoveryPromptForStrategy("model-fallback"),
+      prompt: getRecoveryPromptForStrategy("model-fallback", promptContext),
       stepDownThinkingLevel: undefined,
       fallbackTarget,
     };
@@ -150,7 +180,7 @@ export function selectNextRecoveryAction(input: {
         kind: "recover",
         strategy: "model-fallback",
         level: 4,
-        prompt: getRecoveryPromptForStrategy("model-fallback"),
+        prompt: getRecoveryPromptForStrategy("model-fallback", promptContext),
         stepDownThinkingLevel: undefined,
         fallbackTarget,
       };
@@ -159,7 +189,7 @@ export function selectNextRecoveryAction(input: {
       kind: "recover",
       strategy: "strategy-reset",
       level: 3,
-      prompt: getRecoveryPromptForStrategy("strategy-reset"),
+      prompt: getRecoveryPromptForStrategy("strategy-reset", promptContext),
       stepDownThinkingLevel: undefined,
       fallbackTarget: undefined,
     };
@@ -176,7 +206,7 @@ export function selectNextRecoveryAction(input: {
     kind: "recover",
     strategy: chosenStrategy,
     level: resolveStrategyLevel(chosenStrategy),
-    prompt: getRecoveryPromptForStrategy(chosenStrategy),
+    prompt: getRecoveryPromptForStrategy(chosenStrategy, promptContext),
     stepDownThinkingLevel: nextThinkingLevel,
     fallbackTarget: undefined,
   };

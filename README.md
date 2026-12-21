@@ -1,17 +1,19 @@
 # pi-loop-recovery
 
-Pi Coding Agent 向けの自動ループ復帰拡張機能（Pi Package）です。既存の `pi-loop-police` が検知して中断した推論ループ・出力ループに対して、コンテキストを非破壊に修復し、Pi が完全停止した `agent_settled` のタイミングで自動再開します。
+Pi Coding Agent 向けの単独動作する自動ループ検知・復帰拡張機能（Pi Package）です。思考・出力・ツール引数ストリーム（`write` や `edit`）の反復と、同一ファイルへの反復 `write` を内蔵エンジンで検知し、コンテキストを非破壊に修復したうえで `agent_settled` のタイミングで自動再開します。
 
-## 特徴と役割分担
+## 特徴
 
-`pi-loop-police` はループの検知・中断・切り詰めを担当し、`pi-loop-recovery` はコンテキスト修復と段階的な自動復帰を担当します。
+外部のループ検知パッケージは不要です。検知から中断、コンテキスト修復、段階的復帰まで 1 パッケージで完結します。
 
-- セッション JSONL を直接書き換えません。`context` フックでループした応答や古い警告・古い復帰指示だけを API 送信内容から除外します。
+- 内蔵ストリーム検知器が `thinking`、`text`、`toolcall_delta`（`write` と `edit`）を監視し、完全一致の反復、行番号付き単一改行コードの周期反復、段落の意味的反復を早期に中断します。
+- ツール実行前の `tool_call` ゲートが、反復を含む `write` ペイロード、検証なしでの同一パス `write` 連発、反復ツール呼び出し列、過剰な単一ファイル再読をブロックします。
+- `stopReason === "length"` で打ち切られた巨大 `write` や中断応答の未完了 `toolCall` をコンテキストから除外し、整合性を保ったまま自動再開します。
+- セッション JSONL を直接書き換えません。`context` フックで汚染部分と古い復帰指示だけを API 送信内容から除外します。
 - `message_end` 中に積まれて破棄される `steeringQueue` の競合を避け、`agent_settled` で自動再開します。
 - 完了済みのツール呼び出し結果と正常な応答を維持します。
-- ツール実行中にループ検知が発火した場合や、実行中の中断で結果が不確定になった場合は自動再開せず停止します。
-- ユーザーによる明示的な中止、API エラー、他の拡張機能による先行再開、新しいユーザー入力、セッション切り替えを検知して復帰を取り消します。
-- 連続失敗時は `clean-resume`、`action-resume`、`strategy-reset` の順に戦略を切り替え、上限到達で停止します。
+- 実行中の中断で結果が不確定になった場合や、ユーザーによる明示的な中止、API エラー、他の拡張機能による先行再開、新しいユーザー入力、セッション切り替え時は自動再開しません。
+- 連続失敗時は `clean-resume`、`action-resume`、`strategy-reset` の順に戦略を切り替え、`write` 起因のループでは小分けの `edit` へ誘導します。
 - モデルフォールバック（`once`、`until-progress`、`until-complete`、`permanent`）と推論レベルの一時引き下げは既定で無効のオプトイン設定です。
 
 ## 前提条件
@@ -53,7 +55,7 @@ Pi 上で `/loop-recovery` コマンドを利用できます。
 - `/loop-recovery reset` は再試行カウンターと不確定ツール停止状態を初期化します。
 - `/loop-recovery history` は本文や思考テキストを含まない直近の復帰履歴を表示します。
 - `/loop-recovery config` はマージ済みの有効設定と警告を表示します。
-- `/loop-recovery doctor` はセッション状態、`loop-police:detection` の観測状況、設定パスと警告を診断します。
+- `/loop-recovery doctor` はセッション状態、内蔵検知エンジンの構成、設定パスと警告を診断します。
 
 ## 設定
 
@@ -62,6 +64,13 @@ Pi 上で `/loop-recovery` コマンドを利用できます。
 ```json
 {
   "enabled": true,
+  "detection": {
+    "source": "builtin",
+    "includePostTurnLoops": false,
+    "streamCheckIntervalChars": 384,
+    "maxWriteSamePathConsecutive": 3,
+    "maxSameFileReads": 8
+  },
   "recovery": {
     "maxConsecutiveAttempts": 3,
     "maxAttemptsPerTask": 20,

@@ -30,7 +30,7 @@ repos:
         stages: [manual]
 
   - repo: https://github.com/semgrep/semgrep
-    rev: 082ca45478ee4dcc4275d805c0325a7fcd509990 # frozen: v1.187.0
+    rev: aa20ece06c260b325a7c0657bd6da380d87b1711 # frozen: v1.189.0
     hooks:
       - id: semgrep
         # github-actions-mutable-action-tag cannot read actions.lock and reports locked tag references.

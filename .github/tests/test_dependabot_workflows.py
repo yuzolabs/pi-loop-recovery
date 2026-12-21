@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -13,12 +15,31 @@ import yaml
 
 GITHUB_DIRECTORY = Path(__file__).resolve().parents[1]
 AUTO_MERGE_WORKFLOW = yaml.safe_load(
-    (GITHUB_DIRECTORY / "workflows/dependabot-auto-merge.yml").read_text()
+    (GITHUB_DIRECTORY / "workflows/dependabot-auto-merge.yml").read_text(encoding="utf-8")
 )
 SECURITY_WORKFLOW = yaml.safe_load(
-    (GITHUB_DIRECTORY / "workflows/security-scan.yml").read_text()
+    (GITHUB_DIRECTORY / "workflows/security-scan.yml").read_text(encoding="utf-8")
 )
 AUTO_MERGE_JOB = AUTO_MERGE_WORKFLOW["jobs"]["dependabot-auto-merge"]
+
+
+def resolve_bash_executable():
+    """Prefer Git Bash on Windows to avoid WSL system32/bash.exe missing jq."""
+    if os.name != "nt":
+        return "bash"
+    git_path = shutil.which("git")
+    if git_path is not None:
+        candidate = Path(git_path).resolve().parents[1] / "bin" / "bash.exe"
+        if candidate.is_file():
+            return str(candidate)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(entry) / "bash.exe"
+        if candidate.is_file() and "system32" not in str(candidate).lower():
+            return str(candidate)
+    return "bash"
+
+
+BASH_EXECUTABLE = resolve_bash_executable()
 
 
 def dependabot_commit_fixture(sha="event-head", author="dependabot[bot]", verified=True):
@@ -45,9 +66,9 @@ class DependabotWorkflowTests(unittest.TestCase):
     def run_workflow_guard(self, step_index, *, commits=None, rules=None, api_failure=False):
         """Run the unchanged workflow shell with an isolated, fixture-only gh binary."""
         with tempfile.TemporaryDirectory() as directory:
-            gh = Path(directory) / "gh"
-            gh.write_text(
-                "#!/usr/bin/env python3\n"
+            temp_path = Path(directory)
+            gh_script = temp_path / "gh_mock.py"
+            gh_script.write_text(
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
                 "if args[0] == 'api':\n"
@@ -57,13 +78,23 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "elif args[:2] == ['pr', 'merge']:\n"
                 "    print('MERGE ' + json.dumps(args))\n"
                 "else:\n"
-                "    sys.exit('Unexpected gh command: ' + repr(args))\n"
+                "    sys.exit('Unexpected gh command: ' + repr(args))\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            gh = temp_path / "gh"
+            gh.write_text(
+                '#!/usr/bin/env sh\nexec "$MOCK_PYTHON" "$MOCK_GH_PY" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
             )
             gh.chmod(0o755)
             env = {
                 **os.environ,
                 "PATH": directory + os.pathsep + os.environ["PATH"],
-                "RUNNER_TEMP": directory,
+                "MOCK_PYTHON": Path(sys.executable).resolve().as_posix(),
+                "MOCK_GH_PY": gh_script.as_posix(),
+                "RUNNER_TEMP": temp_path.as_posix(),
                 "GH_TOKEN": "test-token-not-a-credential",
                 "GH_REPO": "owner/repo",
                 "PR_NUMBER": "42",
@@ -74,8 +105,8 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "API_FAILURE": "1" if api_failure else "0",
             }
             return subprocess.run(
-                ["bash", "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
-                env=env, capture_output=True, text=True, check=False,
+                [BASH_EXECUTABLE, "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=False,
             )
 
     def test_every_commit_page_is_verified(self):
@@ -117,7 +148,7 @@ class DependabotWorkflowTests(unittest.TestCase):
         ])
 
     def test_checked_in_ruleset_enforces_the_expected_gate_without_bypass(self):
-        ruleset = json.loads((GITHUB_DIRECTORY / "rulesets/dependency-update-ci.json").read_text())
+        ruleset = json.loads((GITHUB_DIRECTORY / "rulesets/dependency-update-ci.json").read_text(encoding="utf-8"))
         self.assertEqual(ruleset["enforcement"], "active")
         self.assertEqual(ruleset["bypass_actors"], [])
         self.assertEqual(ruleset["conditions"]["ref_name"]["include"], ["refs/heads/main"])
@@ -163,7 +194,7 @@ class DependabotWorkflowTests(unittest.TestCase):
         gate = SECURITY_WORKFLOW["jobs"]["dependency-update-ci"]
         self.assertEqual(gate["if"], "always()")
         self.assertEqual(set(gate["needs"]), {
-            "gitleaks", "semgrep", "zizmor", "dependency-validation", "lockfile",
+            "gitleaks", "semgrep", "zizmor", "dependency-validation", "quality", "lockfile",
         })
         for job in SECURITY_WORKFLOW["jobs"].values():
             self.assertNotIn("dependabot[bot]", job.get("if", ""))
@@ -176,14 +207,14 @@ class DependabotWorkflowTests(unittest.TestCase):
                 results = {name: {"result": "success"} for name in gate["needs"]}
                 results["semgrep"]["result"] = outcome
                 result = subprocess.run(
-                    ["bash", "-c", gate["steps"][0]["run"]],
+                    [BASH_EXECUTABLE, "-c", gate["steps"][0]["run"]],
                     env={**os.environ, "CHECK_RESULTS": json.dumps(results)},
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, text=True, encoding="utf-8", check=False,
                 )
                 self.assertEqual(result.returncode == 0, outcome == "success")
 
     def test_major_updates_are_not_ignored(self):
-        dependabot = yaml.safe_load((GITHUB_DIRECTORY / "dependabot.yml").read_text())
+        dependabot = yaml.safe_load((GITHUB_DIRECTORY / "dependabot.yml").read_text(encoding="utf-8"))
         self.assertEqual({entry["package-ecosystem"] for entry in dependabot["updates"]}, {
             "bun", "uv", "github-actions", "pre-commit",
         })

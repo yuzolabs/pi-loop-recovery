@@ -7,6 +7,8 @@ Pi Coding Agent 向けの単独動作する自動ループ検知・復帰拡張�
 外部のループ検知パッケージは不要です。検知から中断、コンテキスト修復、段階的復帰まで 1 パッケージで完結します。
 
 - 内蔵ストリーム検知器が `thinking`、`text`、`toolcall_delta`（`write` と `edit`）を監視し、完全一致の反復、行番号付き単一改行コードの周期反復、段落の意味的反復を早期に中断します。
+- 誤検知を抑えるため、`line-shingle-3` の末尾ユニーク行密度ガード、コードフェンス内の段落判定除外、`paragraph-anchor-cycle` のトークン Jaccard 類似度と末尾アンカー条件を備えます。また `includePostTurnLoops` 有効時は、正常終了時の `recoverable-post-turn` 検知も復帰フローへ通します。
+- 進捗判定では、`bash` と `powershell` の成功コマンドを署名で追跡して読み取り専用コマンドと検証コマンドを区別します。編集成功時に検証コマンドの署名をクリアすることで、編集と再検証のサイクルを維持します。併用 Extension ツールも分類し、`strong` 進捗に到達した際は連続ループカウントをリセットします。
 - ツール実行前の `tool_call` ゲートが、反復を含む `write` ペイロード、検証なしでの同一パス `write` 連発、反復ツール呼び出し列、過剰な単一ファイル再読をブロックします。
 - `stopReason === "length"` で打ち切られた巨大 `write` や中断応答の未完了 `toolCall` をコンテキストから除外し、整合性を保ったまま自動再開します。
 - セッション JSONL を直接書き換えません。`context` フックで汚染部分と古い復帰指示だけを API 送信内容から除外します。
@@ -48,12 +50,12 @@ pi -e ./extensions/index.ts
 Pi 上で `/loop-recovery` コマンドを利用できます。
 
 - `/loop-recovery` は現在の有効状態と利用可能なサブコマンドを表示します。
-- `/loop-recovery status` は再試行予算、ループ種別ごとの件数、復帰統計を表示します。
+- `/loop-recovery status` は再試行予算、ループ種別ごとの件数、復帰統計、復帰後の進捗到達数（実効復帰率）を表示します。
 - `/loop-recovery enable` と `/loop-recovery disable` は現在のセッションで自動復帰を切り替えます。
 - `/loop-recovery retry` は停止中のタスクを手動で再開します。
 - `/loop-recovery cancel` は待機中の自動復帰を取り消します。
 - `/loop-recovery reset` は再試行カウンターと不確定ツール停止状態を初期化します。
-- `/loop-recovery history` は本文や思考テキストを含まない直近の復帰履歴を表示します。
+- `/loop-recovery history` は本文や思考テキストを含めず、ルール識別子と `progressed` を含む直近の復帰履歴を表示します。
 - `/loop-recovery config` はマージ済みの有効設定と警告を表示します。
 - `/loop-recovery doctor` はセッション状態、内蔵検知エンジンの構成、設定パスと警告を診断します。
 
@@ -109,6 +111,7 @@ Pi 上で `/loop-recovery` コマンドを利用できます。
 - `lint:md` は markdownlint-cli2 で Markdown 全体を検査します。
 - `lint:docs` は textlint で `README.md`、`AGENTS.md`、`docs` 配下の日本語文書を検査します。
 - `test` は Vitest（`test:unit`）、`jiti` ロード確認（`test:smoke`）、Python のワークフローテスト（`test:workflows`）を順に実行します。
+- `bun run eval:sessions` は既定で `~/.pi/agent/sessions` の JSONL を読み取り専用で走査します。位置引数または `--path` で対象パスを指定できます。ルール別の発火件数、潜在誤検知、`context` フックの平均処理時間、モデル別・戦略別の復帰統計のみを集計し、生ログやプロンプト、パスは出力・保存しません。
 - `uv run prek run --all-files` は Git フック（gitleaks、Semgrep、zizmor、Biome、TypeScript、markdownlint、textlint）を全ファイルに対して実行します。
 
 AI エージェント向けの作業手順と完了条件は [AGENTS.md](AGENTS.md)、設計の詳細は [開発計画書](docs/plan.md) と [Phase 1 調査結果](docs/phase1-findings.md) を参照してください。

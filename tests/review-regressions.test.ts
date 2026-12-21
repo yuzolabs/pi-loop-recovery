@@ -24,6 +24,7 @@ import {
 } from "../src/recovery-domain.ts";
 import {
   LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
+  LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
   LOOP_RECOVERY_STATE_ENTRY_TYPE,
   parsePersistedHistoryRecord,
   parsePersistedRecoveryState,
@@ -547,6 +548,110 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it("records rule summary and marks resumed recovery as progressed after strong tool progress", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: { recovery: { delayMs: 0 } },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
+    await rig.emit("agent_settled", { aborted: true });
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+
+    await rig.emit("tool_execution_end", {
+      toolCallId: "edit-1",
+      toolName: "edit",
+      result: { content: [{ type: "text", text: "updated" }] },
+      isError: false,
+    });
+
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 1/1 (100%)");
+
+    const historyEntries = rig.entries.filter(
+      (entry) => entry.customType === LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
+    );
+    expect(historyEntries).toHaveLength(1);
+    const historyData = historyEntries[0]?.data as Record<string, unknown>;
+    expect(historyData["summary"]).toBe("reg-test");
+    expect(historyData["lastCompletedAction"]).toBeNull();
+
+    const progressEntries = rig.entries.filter(
+      (entry) => entry.customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
+    );
+    expect(progressEntries).toHaveLength(1);
+    expect(progressEntries[0]?.data).toMatchObject({ progressed: true });
+  });
+
+  it("marks resumed recovery as not progressed when another loop occurs before strong progress", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: { recovery: { delayMs: 0 } },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
+    await rig.emit("agent_settled", { aborted: true });
+    rig.mockPi.events.emit(
+      LOOP_RECOVERY_DETECTION_CHANNEL,
+      makeDetection({ timestamp: "2026-12-21T13:02:00.000Z" }),
+    );
+    await rig.emit("agent_settled", { aborted: true });
+
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 0/2 (0%)");
+    const progressEntries = rig.entries.filter(
+      (entry) => entry.customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
+    );
+    expect(progressEntries).toHaveLength(1);
+    expect(progressEntries[0]?.data).toMatchObject({ progressed: false });
+  });
+
+  it("restores persisted history progress updates and shows rule summaries", async () => {
+    const historyRecord = {
+      timestamp: "2026-12-21T13:00:00.000Z",
+      sessionId: "reg-session",
+      provider: "mock-fw",
+      modelId: PRIMARY_MODEL.id,
+      loopEvent: "thinking_cycle",
+      summary: "line-cycle-2",
+      lastCompletedAction: "edit",
+      strategy: "clean-resume",
+      attemptNumber: 1,
+      recoveryDelayMs: 0,
+      excludedMessageCount: 0,
+      outcome: "resumed",
+      progressed: null,
+      fallbackUsed: false,
+      contextPercent: 10,
+      turnIndex: 0,
+      thinkingLevel: "high",
+    };
+    const rig = createRuntimeRig({
+      initialEntries: [
+        { type: "custom", customType: LOOP_RECOVERY_HISTORY_ENTRY_TYPE, data: historyRecord },
+        {
+          type: "custom",
+          customType: LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
+          data: {
+            recordTimestamp: "2026-12-21T13:00:00.000Z",
+            sessionId: "reg-session",
+            attemptNumber: 1,
+            progressed: true,
+          },
+        },
+      ],
+    });
+
+    await rig.emit("session_start");
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 1/1 (100%)");
+
+    await rig.runCommand("history");
+    const historyMessage = rig.notifications.at(-1)?.message ?? "";
+    expect(historyMessage).toContain("thinking_cycle(line-cycle-2)");
+    expect(historyMessage).toContain("progressed=true");
+  });
+
   it("enforces nested project fallback strip, finite persisted numbers, and safe config invariants", () => {
     const resolved = resolveEffectiveConfig({
       globalConfig: {
@@ -612,5 +717,7 @@ describe("Security and correctness regression coverage", () => {
     expect(parsedHistory?.attemptNumber).toBe(0);
     expect(parsedHistory?.recoveryDelayMs).toBe(0);
     expect(parsedHistory?.contextPercent).toBeNull();
+    expect(parsedHistory?.summary).toBeUndefined();
+    expect(parsedHistory?.lastCompletedAction).toBeNull();
   });
 });

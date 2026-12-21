@@ -16,6 +16,23 @@ export const LOOP_RECOVERY_STATE_ENTRY_TYPE = "loop-recovery:state";
 
 export const LOOP_RECOVERY_HISTORY_ENTRY_TYPE = "loop-recovery:history";
 
+export const LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE = "loop-recovery:history-progress";
+
+export interface HistoryProgressUpdate {
+  recordTimestamp: string;
+  sessionId: string;
+  attemptNumber: number;
+  progressed: boolean;
+}
+
+const RULE_SUMMARY_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+
+export function sanitizeRuleSummary(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 80) return undefined;
+  return RULE_SUMMARY_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -146,6 +163,26 @@ function isHistoryOutcome(value: string): value is RecoveryHistoryOutcome {
   return VALID_HISTORY_OUTCOMES.has(value);
 }
 
+export function parsePersistedHistoryProgressUpdate(raw: unknown): HistoryProgressUpdate | null {
+  if (!isPlainRecord(raw)) return null;
+  const recordTimestamp = raw["recordTimestamp"];
+  const sessionId = raw["sessionId"];
+  const attemptNumber = raw["attemptNumber"];
+  const progressed = raw["progressed"];
+  if (
+    typeof recordTimestamp !== "string" ||
+    recordTimestamp.length === 0 ||
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    typeof attemptNumber !== "number" ||
+    !Number.isFinite(attemptNumber) ||
+    typeof progressed !== "boolean"
+  ) {
+    return null;
+  }
+  return { recordTimestamp, sessionId, attemptNumber, progressed };
+}
+
 export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord | null {
   if (!isPlainRecord(raw)) return null;
   const timestamp = raw["timestamp"];
@@ -166,12 +203,17 @@ export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord
   ) {
     return null;
   }
+  const summary =
+    typeof raw["summary"] === "string" ? sanitizeRuleSummary(raw["summary"]) : undefined;
   return {
     timestamp,
     sessionId: toSessionId(sessionId),
     provider: typeof raw["provider"] === "string" ? raw["provider"] : null,
     modelId: typeof raw["modelId"] === "string" ? raw["modelId"] : null,
     loopEvent,
+    ...(summary !== undefined ? { summary } : {}),
+    lastCompletedAction:
+      typeof raw["lastCompletedAction"] === "string" ? raw["lastCompletedAction"] : null,
     strategy,
     attemptNumber: finiteNumberOr(raw["attemptNumber"], 0),
     recoveryDelayMs: finiteNumberOr(raw["recoveryDelayMs"], 0),
@@ -242,14 +284,17 @@ export function formatStatusReport(input: {
 }): string {
   const byEvent = new Map<string, number>();
   let resumedCount = 0;
+  let progressedCount = 0;
   let suspendedCount = 0;
   let fallbackCount = 0;
   for (const record of input.records) {
     byEvent.set(record.loopEvent, (byEvent.get(record.loopEvent) ?? 0) + 1);
     if (record.outcome === "resumed") resumedCount += 1;
+    if (record.outcome === "resumed" && record.progressed === true) progressedCount += 1;
     if (record.outcome === "suspended") suspendedCount += 1;
     if (record.fallbackUsed) fallbackCount += 1;
   }
+  const effectiveRate = resumedCount === 0 ? 0 : Math.round((progressedCount / resumedCount) * 100);
 
   const eventLines =
     byEvent.size === 0
@@ -266,6 +311,7 @@ export function formatStatusReport(input: {
     `Detection counts (${input.records.length} total):`,
     ...eventLines,
     `Recovery: resumed ${resumedCount}, suspended ${suspendedCount}, fallbacks ${fallbackCount}`,
+    `Recovery progress: ${progressedCount}/${resumedCount} (${effectiveRate}%)`,
     `Context buckets: <50% ${buckets.low}, 50-74% ${buckets.medium}, >=75% ${buckets.high}, unknown ${buckets.unknown}`,
   ].join("\n");
 }
@@ -275,10 +321,12 @@ export function formatHistoryReport(records: readonly RecoveryHistoryRecord[]): 
     return "pi-loop-recovery - History\nNo detection or recovery records in this session.";
   }
   const latest = records.slice(-10);
-  const lines = latest.map(
-    (record) =>
-      `${record.timestamp} | ${record.loopEvent} | ${record.strategy} #${record.attemptNumber} | ${record.outcome} | excluded=${record.excludedMessageCount}`,
-  );
+  const lines = latest.map((record) => {
+    const rule = record.summary ? `${record.loopEvent}(${record.summary})` : record.loopEvent;
+    const progressed =
+      record.progressed === null ? "unknown" : record.progressed ? "true" : "false";
+    return `${record.timestamp} | ${rule} | ${record.strategy} #${record.attemptNumber} | ${record.outcome} | progressed=${progressed} | excluded=${record.excludedMessageCount}`;
+  });
   return ["pi-loop-recovery - Recent History", ...lines].join("\n");
 }
 

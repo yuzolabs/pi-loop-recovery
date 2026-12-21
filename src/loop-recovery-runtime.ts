@@ -49,10 +49,14 @@ import {
   formatDoctorReport,
   formatHistoryReport,
   formatStatusReport,
+  type HistoryProgressUpdate,
   LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
+  LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
   LOOP_RECOVERY_STATE_ENTRY_TYPE,
+  parsePersistedHistoryProgressUpdate,
   parsePersistedHistoryRecord,
   parsePersistedRecoveryState,
+  sanitizeRuleSummary,
 } from "./recovery-statistics-store.ts";
 import { selectNextRecoveryAction } from "./recovery-strategy-ladder.ts";
 
@@ -134,6 +138,7 @@ export function registerLoopRecoveryExtension(
   let suspendedReason: string | null = null;
   let activeAttemptId: RecoveryAttemptId | null = null;
   let lastRecoveryAttemptId: RecoveryAttemptId | null = null;
+  let pendingResumedRecord: RecoveryHistoryRecord | null = null;
   let lastExcludedMessageCount = 0;
   let lastAbortedAssistantTimestamp: number | undefined;
   let userCancelled = false;
@@ -265,12 +270,15 @@ export function registerLoopRecoveryExtension(
   ) => {
     const cfg = getEffectiveConfig(ctx);
     const contextUsage = ctx?.getContextUsage();
+    const summary = sanitizeRuleSummary(input.detection.summary);
     const record: RecoveryHistoryRecord = {
       timestamp: new Date(nowMs()).toISOString(),
       sessionId: input.detection.sessionId,
       provider: ctx?.model?.provider ?? input.detection.model?.provider ?? null,
       modelId: ctx?.model?.id ?? input.detection.model?.id ?? null,
       loopEvent: input.detection.kind,
+      ...(summary !== undefined ? { summary } : {}),
+      lastCompletedAction,
       strategy: input.strategy,
       attemptNumber: input.attemptNumber,
       recoveryDelayMs: input.recoveryDelayMs,
@@ -283,8 +291,29 @@ export function registerLoopRecoveryExtension(
       thinkingLevel: ctx?.thinkingLevel ?? null,
     };
     historyRecords.push(record);
+    if (input.outcome === "resumed") {
+      pendingResumedRecord = record;
+    }
     if (cfg.logging.enabled) {
       pi.appendEntry(LOOP_RECOVERY_HISTORY_ENTRY_TYPE, record);
+    }
+  };
+
+  const markPendingResumedProgress = (ctx: ExtensionContext | undefined, progressed: boolean) => {
+    if (pendingResumedRecord === null) return;
+    const record = pendingResumedRecord;
+    pendingResumedRecord = null;
+    if (record.progressed === progressed) return;
+    record.progressed = progressed;
+    const cfg = getEffectiveConfig(ctx);
+    if (cfg.logging.enabled) {
+      const update: HistoryProgressUpdate = {
+        recordTimestamp: record.timestamp,
+        sessionId: record.sessionId,
+        attemptNumber: record.attemptNumber,
+        progressed,
+      };
+      pi.appendEntry(LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE, update);
     }
   };
 
@@ -384,10 +413,12 @@ export function registerLoopRecoveryExtension(
     budget = createInitialRetryBudget();
     handledDetectionKeys = new Set();
     historyRecords = [];
+    pendingResumedRecord = null;
     suspendedReason = null;
     lastCompletedAction = null;
 
     let restoredState: LoopRecoveryStateEntryData | null = null;
+    const progressUpdates: HistoryProgressUpdate[] = [];
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type !== "custom") continue;
       if (entry.customType === LOOP_RECOVERY_STATE_ENTRY_TYPE) {
@@ -399,6 +430,25 @@ export function registerLoopRecoveryExtension(
         const parsed = parsePersistedHistoryRecord(entry.data);
         if (parsed !== null) {
           historyRecords.push(parsed);
+        }
+      } else if (entry.customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE) {
+        const parsed = parsePersistedHistoryProgressUpdate(entry.data);
+        if (parsed !== null) {
+          progressUpdates.push(parsed);
+        }
+      }
+    }
+    for (const update of progressUpdates) {
+      for (let i = historyRecords.length - 1; i >= 0; i -= 1) {
+        const record = historyRecords[i];
+        if (
+          record !== undefined &&
+          record.timestamp === update.recordTimestamp &&
+          record.sessionId === update.sessionId &&
+          record.attemptNumber === update.attemptNumber
+        ) {
+          record.progressed = update.progressed;
+          break;
         }
       }
     }
@@ -459,6 +509,7 @@ export function registerLoopRecoveryExtension(
     reason: string,
     outcome: RecoveryHistoryOutcome,
   ) => {
+    markPendingResumedProgress(targetCtx, false);
     suspendedReason = reason;
     machineState = {
       kind: "suspended",
@@ -514,6 +565,8 @@ export function registerLoopRecoveryExtension(
       return;
     }
     if (userCancelled) return;
+
+    markPendingResumedProgress(latestContext, false);
 
     if (inFlightToolCalls.size > 0 && detection.classification === "recoverable-stream") {
       hasUncertainSideEffects = true;
@@ -691,6 +744,7 @@ export function registerLoopRecoveryExtension(
       startedAtMs: nowMs(),
     };
     persistState(targetCtx);
+    markPendingResumedProgress(targetCtx, false);
     recordHistory(targetCtx, {
       detection: waiting.detection,
       strategy: waiting.strategy,
@@ -740,6 +794,7 @@ export function registerLoopRecoveryExtension(
     toolCallMeta = new Map();
     activeAttemptId = null;
     lastRecoveryAttemptId = null;
+    pendingResumedRecord = null;
     lastExcludedMessageCount = 0;
     lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
@@ -1007,6 +1062,7 @@ export function registerLoopRecoveryExtension(
     if (classified.progress === "strong") {
       currentTurnHasStrongProgress = true;
       detector.resetConsecutiveLoopCount();
+      markPendingResumedProgress(ctx, true);
     }
   });
 
@@ -1068,6 +1124,7 @@ export function registerLoopRecoveryExtension(
         detector.resetConsecutiveLoopCount();
         budget = applyProgressToBudget(budget, "candidate-complete");
         currentTurnHasStrongProgress = true;
+        markPendingResumedProgress(ctx, true);
       }
     }
   });
@@ -1317,6 +1374,7 @@ export function registerLoopRecoveryExtension(
       case "reset": {
         clearPendingTimer();
         detector.resetTask();
+        pendingResumedRecord = null;
         budget = resetTaskRetryBudget(budget, nowMs());
         suspendedReason = null;
         hasUncertainSideEffects = false;

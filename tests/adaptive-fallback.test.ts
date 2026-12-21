@@ -1,0 +1,388 @@
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import { registerLoopRecoveryExtension } from "../src/loop-recovery-runtime.ts";
+import {
+  type FallbackMode,
+  type RecoveryHistoryRecord,
+  toSessionId,
+} from "../src/recovery-domain.ts";
+import { computeContextUsageBuckets } from "../src/recovery-statistics-store.ts";
+import {
+  createPiSessionHarness,
+  DEFAULT_MOCK_MODEL,
+  FALLBACK_MOCK_MODEL,
+  type PiSessionHarness,
+} from "./helpers/pi-session-harness.ts";
+
+let harness: PiSessionHarness | undefined;
+
+afterEach(() => {
+  harness?.dispose();
+  harness = undefined;
+});
+
+function createEditTool(): ToolDefinition {
+  return {
+    name: "edit",
+    label: "edit",
+    description: "Mock edit tool for strong progress verification",
+    parameters: Type.Object({ path: Type.String() }),
+    execute: async (_id, params) => {
+      const target =
+        typeof params === "object" && params !== null && "path" in params
+          ? String(params.path)
+          : "file";
+      return { content: [{ type: "text", text: `edited ${target}` }], details: undefined };
+    },
+  };
+}
+
+function createReadTool(): ToolDefinition {
+  return {
+    name: "read",
+    label: "read",
+    description: "Mock read tool for weak progress verification",
+    parameters: Type.Object({ path: Type.String() }),
+    execute: async (_id, params) => {
+      const target =
+        typeof params === "object" && params !== null && "path" in params
+          ? String(params.path)
+          : "file";
+      return { content: [{ type: "text", text: `read ${target}` }], details: undefined };
+    },
+  };
+}
+
+function createMockRuntime(options: {
+  scopedModels: Array<{ model: { provider: string; id: string } }>;
+  contextPercent: number;
+  fallbackProvider: string;
+  fallbackModelId: string;
+  compactThreshold?: number | null;
+}) {
+  const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const busListeners = new Map<string, Array<(payload: unknown) => void>>();
+  const notifications: Array<{ message: string; level: string }> = [];
+  const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+  const setModel = vi.fn(async () => true);
+  const sendMessage = vi.fn();
+  const compact = vi.fn((opts: { onComplete?: () => void; onError?: (err: Error) => void }) => {
+    queueMicrotask(() => opts.onComplete?.());
+  });
+
+  const mockPi = {
+    on: (event: string, handler: (...args: unknown[]) => unknown) => {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    events: {
+      on: (channel: string, cb: (payload: unknown) => void) => {
+        const list = busListeners.get(channel) ?? [];
+        list.push(cb);
+        busListeners.set(channel, list);
+        return () => {};
+      },
+      emit: (channel: string, payload: unknown) => {
+        for (const cb of busListeners.get(channel) ?? []) cb(payload);
+      },
+    },
+    registerCommand: vi.fn(),
+    appendEntry: (customType: string, data: unknown) => {
+      entries.push({ type: "custom", customType, data });
+    },
+    sendMessage,
+    setModel,
+    getThinkingLevel: vi.fn(() => "high"),
+    setThinkingLevel: vi.fn(),
+  } as unknown as ExtensionAPI;
+
+  const mockCtx = {
+    cwd: process.cwd(),
+    mode: "rpc",
+    hasUI: true,
+    model: {
+      id: DEFAULT_MOCK_MODEL.id,
+      name: DEFAULT_MOCK_MODEL.name,
+      provider: DEFAULT_MOCK_MODEL.provider,
+    },
+    thinkingLevel: "high",
+    scopedModels: options.scopedModels,
+    isProjectTrusted: () => false,
+    isIdle: () => true,
+    getContextUsage: () => ({ percent: options.contextPercent }),
+    compact,
+    modelRegistry: {
+      find: (provider: string, id: string) =>
+        provider === options.fallbackProvider && id === options.fallbackModelId
+          ? { provider, id, name: "Fallback" }
+          : undefined,
+    },
+    sessionManager: {
+      getSessionId: () => "adaptive-test-session",
+      getLeafId: () => "leaf-1",
+      getBranch: () => entries,
+    },
+    ui: {
+      notify: (message: string, level = "info") => {
+        notifications.push({ message, level });
+      },
+      setStatus: vi.fn(),
+      onTerminalInput: () => () => {},
+    },
+  } as unknown as ExtensionCommandContext;
+
+  registerLoopRecoveryExtension(mockPi, {
+    configOverrides: {
+      recovery: {
+        delayMs: 0,
+        maxConsecutiveAttempts: 2,
+        strategies: ["model-fallback"],
+        compactOnHighContextPercent: options.compactThreshold ?? null,
+      },
+      fallback: {
+        enabled: true,
+        mode: "once",
+        provider: options.fallbackProvider,
+        modelId: options.fallbackModelId,
+      },
+    },
+  });
+
+  const emit = async (event: string, payload: unknown = {}) => {
+    for (const handler of handlers.get(event) ?? []) {
+      await handler(payload, mockCtx as unknown as ExtensionContext);
+    }
+  };
+
+  return { mockPi, mockCtx, emit, setModel, sendMessage, compact, notifications };
+}
+
+describe("Adaptive fallback, thinking step-down, and compaction", () => {
+  it.each<{
+    mode: FallbackMode;
+    expectedModels: string[];
+  }>([
+    {
+      mode: "once",
+      expectedModels: [DEFAULT_MOCK_MODEL.id, FALLBACK_MOCK_MODEL.id, DEFAULT_MOCK_MODEL.id],
+    },
+    {
+      mode: "until-progress",
+      expectedModels: [
+        DEFAULT_MOCK_MODEL.id,
+        FALLBACK_MOCK_MODEL.id,
+        FALLBACK_MOCK_MODEL.id,
+        DEFAULT_MOCK_MODEL.id,
+      ],
+    },
+    {
+      mode: "until-complete",
+      expectedModels: [DEFAULT_MOCK_MODEL.id, FALLBACK_MOCK_MODEL.id, DEFAULT_MOCK_MODEL.id],
+    },
+    {
+      mode: "permanent",
+      expectedModels: [DEFAULT_MOCK_MODEL.id, FALLBACK_MOCK_MODEL.id, FALLBACK_MOCK_MODEL.id],
+    },
+  ])("handles opt-in Level 4 fallback mode '$mode'", async ({ mode, expectedModels }) => {
+    harness = await createPiSessionHarness({
+      models: [DEFAULT_MOCK_MODEL, FALLBACK_MOCK_MODEL],
+      customTools: [createReadTool(), createEditTool()],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: {
+              recovery: {
+                delayMs: 0,
+                maxConsecutiveAttempts: 2,
+                strategies: ["model-fallback"],
+              },
+              fallback: {
+                enabled: true,
+                mode,
+                provider: FALLBACK_MOCK_MODEL.provider,
+                modelId: FALLBACK_MOCK_MODEL.id,
+              },
+            },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 1) return { kind: "semantic-loop" };
+        if (mode === "until-progress") {
+          if (callNumber === 2) {
+            return {
+              kind: "tool-call",
+              toolName: "read",
+              args: { path: "src/info.ts" },
+              toolCallId: "read-1",
+            };
+          }
+          if (callNumber === 3) return { kind: "text", text: "Progress complete." };
+          return { kind: "text", text: "Back on default model." };
+        }
+        return { kind: "text", text: `Reply ${callNumber}` };
+      },
+    });
+
+    await harness.session.prompt("First task");
+    await harness.waitForSettledIdle();
+
+    await harness.session.prompt("Follow-up task");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests.map((req) => req.modelId)).toEqual(expectedModels);
+  });
+
+  it("refuses fallback targets outside scopedModels and allows targets inside scopedModels", async () => {
+    const blocked = createMockRuntime({
+      scopedModels: [
+        { model: { provider: DEFAULT_MOCK_MODEL.provider, id: DEFAULT_MOCK_MODEL.id } },
+      ],
+      contextPercent: 30,
+      fallbackProvider: FALLBACK_MOCK_MODEL.provider,
+      fallbackModelId: FALLBACK_MOCK_MODEL.id,
+    });
+    await blocked.emit("session_start");
+    blocked.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
+      event: "semantic_loop",
+      timestamp: "2026-12-21T12:20:00.000Z",
+      model: DEFAULT_MOCK_MODEL,
+      sessionId: "adaptive-test-session",
+      sessionFile: null,
+      cwd: process.cwd(),
+      turnIndex: 0,
+      consecutiveLoops: 1,
+      details: {},
+    });
+    await blocked.emit("agent_settled", { aborted: true });
+    expect(blocked.setModel).not.toHaveBeenCalled();
+    expect(
+      blocked.notifications.some((note) => note.message.includes("outside scoped models")),
+    ).toBe(true);
+
+    const allowed = createMockRuntime({
+      scopedModels: [
+        { model: { provider: DEFAULT_MOCK_MODEL.provider, id: DEFAULT_MOCK_MODEL.id } },
+        { model: { provider: FALLBACK_MOCK_MODEL.provider, id: FALLBACK_MOCK_MODEL.id } },
+      ],
+      contextPercent: 30,
+      fallbackProvider: FALLBACK_MOCK_MODEL.provider,
+      fallbackModelId: FALLBACK_MOCK_MODEL.id,
+    });
+    await allowed.emit("session_start");
+    allowed.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
+      event: "semantic_loop",
+      timestamp: "2026-12-21T12:21:00.000Z",
+      model: DEFAULT_MOCK_MODEL,
+      sessionId: "adaptive-test-session",
+      sessionFile: null,
+      cwd: process.cwd(),
+      turnIndex: 0,
+      consecutiveLoops: 1,
+      details: {},
+    });
+    await allowed.emit("agent_settled", { aborted: true });
+    expect(allowed.setModel).toHaveBeenCalledTimes(1);
+    expect(allowed.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("steps thinking level down high -> medium -> low and restores after strong progress", async () => {
+    harness = await createPiSessionHarness({
+      customTools: [createEditTool()],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: {
+              recovery: {
+                delayMs: 0,
+                maxConsecutiveAttempts: 3,
+                strategies: ["strategy-reset", "strategy-reset"],
+                adjustThinkingLevel: true,
+              },
+            },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 1 || callNumber === 2) return { kind: "semantic-loop" };
+        if (callNumber === 3) {
+          return {
+            kind: "tool-call",
+            toolName: "edit",
+            args: { path: "src/fixed.ts" },
+            toolCallId: "edit-restore",
+          };
+        }
+        return { kind: "text", text: "Done with restored thinking." };
+      },
+    });
+
+    harness.session.setThinkingLevel("high");
+    await harness.session.prompt("Step down check");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests[0]?.reasoning).toBe("high");
+    expect(harness.providerRequests[1]?.reasoning).toBe("medium");
+    expect(harness.providerRequests[2]?.reasoning).toBe("low");
+    expect(harness.session.thinkingLevel).toBe("high");
+  });
+
+  it("groups context usage buckets and triggers compaction before resuming when threshold is met", async () => {
+    const baseRecord: RecoveryHistoryRecord = {
+      timestamp: "2026-12-21T12:00:00.000Z",
+      sessionId: toSessionId("s"),
+      provider: "mock-fw",
+      modelId: DEFAULT_MOCK_MODEL.id,
+      loopEvent: "semantic_loop",
+      strategy: "clean-resume",
+      attemptNumber: 1,
+      recoveryDelayMs: 0,
+      excludedMessageCount: 1,
+      outcome: "resumed",
+      progressed: true,
+      fallbackUsed: false,
+      contextPercent: 20,
+      turnIndex: 0,
+      thinkingLevel: "high",
+    };
+    expect(
+      computeContextUsageBuckets([
+        { ...baseRecord, contextPercent: 20 },
+        { ...baseRecord, contextPercent: 60 },
+        { ...baseRecord, contextPercent: 85 },
+        { ...baseRecord, contextPercent: null },
+      ]),
+    ).toEqual({ low: 1, medium: 1, high: 1, unknown: 1 });
+
+    const rig = createMockRuntime({
+      scopedModels: [],
+      contextPercent: 88,
+      fallbackProvider: FALLBACK_MOCK_MODEL.provider,
+      fallbackModelId: FALLBACK_MOCK_MODEL.id,
+      compactThreshold: 80,
+    });
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
+      event: "semantic_loop",
+      timestamp: "2026-12-21T12:25:00.000Z",
+      model: DEFAULT_MOCK_MODEL,
+      sessionId: "adaptive-test-session",
+      sessionFile: null,
+      cwd: process.cwd(),
+      turnIndex: 0,
+      consecutiveLoops: 1,
+      details: {},
+    });
+    await rig.emit("agent_settled", { aborted: true });
+
+    expect(rig.compact).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});

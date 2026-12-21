@@ -225,11 +225,41 @@ export function parseLoopRecoveryConfig(
   return { config: out, warnings };
 }
 
+function matchesWildcardIgnoreCase(pattern: string, candidate: string): boolean {
+  const p = pattern.toLowerCase();
+  const s = candidate.toLowerCase();
+  let pi = 0;
+  let si = 0;
+  let starIndex = -1;
+  let matchIndex = 0;
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === s[si]) {
+      pi += 1;
+      si += 1;
+    } else if (pi < p.length && p[pi] === "*") {
+      starIndex = pi;
+      matchIndex = si;
+      pi += 1;
+    } else if (starIndex !== -1) {
+      pi = starIndex + 1;
+      matchIndex += 1;
+      si = matchIndex;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") {
+    pi += 1;
+  }
+  return pi === p.length;
+}
+
 /** Matches wildcard patterns containing * against either provider/modelId or bare modelId. */
 export function matchesModelPattern(pattern: string, model: ModelDescriptor): boolean {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-  const matcher = new RegExp(`^${escaped}$`, "i");
-  return matcher.test(`${model.provider}/${model.id}`) || matcher.test(model.id);
+  return (
+    matchesWildcardIgnoreCase(pattern, `${model.provider}/${model.id}`) ||
+    matchesWildcardIgnoreCase(pattern, model.id)
+  );
 }
 
 function mergePartialConfig(

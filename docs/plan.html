@@ -1,0 +1,1470 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>pi-loop-recovery 開発計画書（Phase 0 開発基盤・CI 設計を含む）</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --plan-color-canvas: #edf1f5;
+      --plan-color-paper: #ffffff;
+      --plan-color-ink: #182233;
+      --plan-color-muted: #5d6778;
+      --plan-color-accent: #235d8c;
+      --plan-color-accent-soft: #e3edf5;
+      --plan-color-warning: #8a5b12;
+      --plan-color-warning-soft: #fff4dc;
+      --plan-color-risk: #a13f3f;
+      --plan-color-risk-soft: #fbe9e9;
+      --plan-color-border: #cfd7e2;
+      --plan-font-body: "BIZ UDPGothic", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif;
+      --plan-font-data: ui-monospace, "SFMono-Regular", Consolas, monospace;
+      --plan-content-width: 74rem;
+      --plan-prose-width: 72ch;
+      --plan-radius-small: 0.35rem;
+      --plan-radius-medium: 0.65rem;
+      --plan-shadow-paper: 0 1rem 3rem rgb(24 34 51 / 8%);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--plan-color-canvas);
+      color: var(--plan-color-ink);
+      font-family: var(--plan-font-body);
+      line-height: 1.7;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+
+    a {
+      color: var(--plan-color-accent);
+      text-decoration-thickness: 0.08em;
+      text-underline-offset: 0.18em;
+    }
+
+    a:hover {
+      text-decoration-thickness: 0.14em;
+    }
+
+    a:focus-visible,
+    summary:focus-visible,
+    .plan-table-scroll:focus-visible {
+      border-radius: 0.2rem;
+      outline: 0.2rem solid var(--plan-color-accent);
+      outline-offset: 0.2rem;
+    }
+
+    h1,
+    h2,
+    h3 {
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+
+    h1 {
+      max-width: 24ch;
+      margin: 0.55rem 0 1rem;
+      font-size: clamp(1.9rem, 4.2vw, 3.3rem);
+      font-weight: 760;
+      letter-spacing: -0.04em;
+    }
+
+    h2 {
+      margin: 0 0 1rem;
+      font-size: clamp(1.35rem, 2vw, 1.75rem);
+      letter-spacing: -0.02em;
+    }
+
+    h3 {
+      margin: 1.5rem 0 0.6rem;
+      font-size: 1.05rem;
+    }
+
+    p,
+    ul,
+    ol,
+    dl {
+      max-width: var(--plan-prose-width);
+    }
+
+    code,
+    pre,
+    time,
+    .plan-meta-value,
+    .plan-status-chip,
+    .plan-metric-value,
+    .plan-tag {
+      font-family: var(--plan-font-data);
+    }
+
+    code {
+      padding: 0.08rem 0.3rem;
+      border-radius: 0.2rem;
+      background: #f1f4f8;
+      font-size: 0.88em;
+    }
+
+    .plan-code {
+      max-width: 100%;
+      margin: 1rem 0;
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      border: 1px solid var(--plan-color-border);
+      border-radius: var(--plan-radius-small);
+      background: #f6f8fb;
+      color: var(--plan-color-ink);
+      font-size: 0.85rem;
+      line-height: 1.55;
+    }
+
+    .plan-code code {
+      padding: 0;
+      background: transparent;
+      font-size: inherit;
+    }
+
+    .plan-page {
+      width: min(calc(100% - 2rem), var(--plan-content-width));
+      margin: 1rem auto;
+      background: var(--plan-color-paper);
+      box-shadow: var(--plan-shadow-paper);
+    }
+
+    .plan-hero {
+      padding: clamp(2rem, 5.5vw, 4.5rem);
+      border-bottom: 1px solid var(--plan-color-border);
+    }
+
+    .plan-eyebrow-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.7rem 1rem;
+      align-items: center;
+      margin-bottom: 1rem;
+      color: var(--plan-color-muted);
+      font-size: 0.86rem;
+      letter-spacing: 0.05em;
+    }
+
+    .plan-status-chip {
+      display: inline-flex;
+      gap: 0.4rem;
+      align-items: center;
+      padding: 0.25rem 0.6rem;
+      border: 1px solid var(--plan-color-warning);
+      border-radius: 999px;
+      background: var(--plan-color-warning-soft);
+      color: var(--plan-color-warning);
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+
+    .plan-thesis {
+      max-width: 60ch;
+      margin: 0;
+      color: var(--plan-color-muted);
+      font-size: clamp(1.02rem, 1.8vw, 1.25rem);
+      line-height: 1.6;
+    }
+
+    .plan-meta-list {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      max-width: none;
+      margin: 2rem 0 0;
+      border: 1px solid var(--plan-color-border);
+      background: var(--plan-color-border);
+    }
+
+    .plan-meta-item {
+      min-width: 0;
+      padding: 0.85rem 1rem;
+      background: var(--plan-color-paper);
+    }
+
+    .plan-meta-label {
+      margin: 0;
+      color: var(--plan-color-muted);
+      font-size: 0.78rem;
+    }
+
+    .plan-meta-value {
+      margin: 0.2rem 0 0;
+      font-size: 0.88rem;
+      font-weight: 700;
+    }
+
+    .plan-decision-spine {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0;
+      max-width: none;
+      margin: 2.3rem 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .plan-decision-step {
+      position: relative;
+      padding: 1.15rem 1.3rem 1.15rem 2rem;
+      border-top: 0.16rem solid var(--plan-color-accent);
+    }
+
+    .plan-decision-step::before {
+      position: absolute;
+      top: -0.48rem;
+      left: 0;
+      width: 0.8rem;
+      height: 0.8rem;
+      border: 0.18rem solid var(--plan-color-paper);
+      border-radius: 50%;
+      background: var(--plan-color-accent);
+      box-shadow: 0 0 0 0.1rem var(--plan-color-accent);
+      content: "";
+    }
+
+    .plan-decision-label {
+      display: block;
+      margin-bottom: 0.25rem;
+      color: var(--plan-color-accent);
+      font-size: 0.76rem;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+    }
+
+    .plan-decision-text {
+      margin: 0;
+      font-weight: 700;
+      line-height: 1.5;
+    }
+
+    .plan-layout {
+      display: grid;
+      grid-template-columns: minmax(11.5rem, 15rem) minmax(0, 1fr);
+      align-items: start;
+    }
+
+    .plan-toc {
+      position: sticky;
+      top: 1rem;
+      padding: 2rem 1.4rem 2.4rem;
+      border-right: 1px solid var(--plan-color-border);
+    }
+
+    .plan-toc-title {
+      margin: 0 0 0.8rem;
+      color: var(--plan-color-muted);
+      font-size: 0.75rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+    }
+
+    .plan-toc-list {
+      display: grid;
+      gap: 0.35rem;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .plan-toc-list a {
+      display: block;
+      padding: 0.28rem 0;
+      color: var(--plan-color-muted);
+      font-size: 0.88rem;
+      text-decoration: none;
+    }
+
+    .plan-toc-list a:hover,
+    .plan-toc-list a:focus-visible {
+      color: var(--plan-color-accent);
+    }
+
+    .plan-content {
+      min-width: 0;
+      padding: 0 clamp(1.25rem, 4.5vw, 4rem) 3.5rem;
+    }
+
+    .plan-section {
+      padding: clamp(2rem, 4.5vw, 3.2rem) 0;
+      border-bottom: 1px solid var(--plan-color-border);
+      scroll-margin-top: 1rem;
+    }
+
+    .plan-section:last-child {
+      border-bottom: 0;
+    }
+
+    .plan-section-kicker {
+      margin: 0 0 0.3rem;
+      color: var(--plan-color-accent);
+      font-size: 0.75rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .plan-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.85rem;
+      max-width: none;
+      margin: 1.3rem 0;
+    }
+
+    .plan-metric {
+      padding: 0.9rem 1rem;
+      border: 1px solid var(--plan-color-border);
+      border-radius: var(--plan-radius-small);
+      background: #f8fafc;
+    }
+
+    .plan-metric-label {
+      margin: 0;
+      color: var(--plan-color-muted);
+      font-size: 0.78rem;
+    }
+
+    .plan-metric-value {
+      margin: 0.2rem 0 0;
+      color: var(--plan-color-ink);
+      font-size: 1.35rem;
+      font-weight: 750;
+      line-height: 1.2;
+    }
+
+    .plan-metric-note {
+      margin: 0.25rem 0 0;
+      color: var(--plan-color-muted);
+      font-size: 0.74rem;
+    }
+
+    .plan-summary-grid,
+    .plan-scope-grid,
+    .plan-risk-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      max-width: none;
+      margin: 1.3rem 0 0;
+    }
+
+    .plan-summary-item,
+    .plan-scope-panel,
+    .plan-risk-item {
+      padding: 1.1rem 1.2rem;
+      border: 1px solid var(--plan-color-border);
+      border-radius: var(--plan-radius-small);
+      background: var(--plan-color-paper);
+    }
+
+    .plan-summary-label,
+    .plan-scope-label,
+    .plan-risk-label {
+      display: block;
+      margin-bottom: 0.4rem;
+      color: var(--plan-color-muted);
+      font-size: 0.78rem;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+    }
+
+    .plan-summary-item p,
+    .plan-risk-item p {
+      margin: 0.35rem 0 0;
+    }
+
+    .plan-summary-item dd {
+      margin: 0;
+    }
+
+    .plan-scope-panel ul {
+      margin: 0.4rem 0 0;
+      padding-left: 1.2rem;
+    }
+
+    .plan-flow {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.65rem;
+      max-width: var(--plan-prose-width);
+      margin: 1.3rem 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .plan-flow-step {
+      position: relative;
+      display: grid;
+      grid-template-columns: 11.5rem minmax(0, 1fr);
+      gap: 0.15rem 1rem;
+      align-items: baseline;
+      padding: 0.8rem 1rem;
+      border: 1px solid var(--plan-color-border);
+      border-left: 0.25rem solid var(--plan-color-accent);
+      border-radius: var(--plan-radius-small);
+      background: #f8fafc;
+      font-size: 0.9rem;
+    }
+
+    .plan-flow-step[data-state="dropped"] {
+      border-left-color: var(--plan-color-risk);
+      background: var(--plan-color-risk-soft);
+    }
+
+    .plan-flow-step[data-state="fixed"] {
+      border-left-color: var(--plan-color-accent);
+      background: var(--plan-color-accent-soft);
+    }
+
+    .plan-flow-index {
+      grid-column: 1;
+      grid-row: 1 / span 2;
+      color: var(--plan-color-muted);
+      font-family: var(--plan-font-data);
+      font-size: 0.78rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .plan-flow-title {
+      grid-column: 2;
+      font-weight: 750;
+      line-height: 1.35;
+    }
+
+    .plan-flow-detail {
+      grid-column: 2;
+      margin: 0.25rem 0 0;
+      font-size: 0.86rem;
+      line-height: 1.5;
+    }
+
+    .plan-tag {
+      display: inline-block;
+      padding: 0.1rem 0.45rem;
+      border: 1px solid var(--plan-color-border);
+      border-radius: 0.25rem;
+      background: #f5f7fa;
+      color: var(--plan-color-ink);
+      font-size: 0.76rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .plan-tag[data-tone="accent"] {
+      border-color: var(--plan-color-accent);
+      background: var(--plan-color-accent-soft);
+      color: var(--plan-color-accent);
+    }
+
+    .plan-tag[data-tone="warning"] {
+      border-color: var(--plan-color-warning);
+      background: var(--plan-color-warning-soft);
+      color: var(--plan-color-warning);
+    }
+
+    .plan-tag[data-tone="risk"] {
+      border-color: var(--plan-color-risk);
+      background: var(--plan-color-risk-soft);
+      color: var(--plan-color-risk);
+    }
+
+    .plan-callout {
+      max-width: var(--plan-prose-width);
+      margin: 1.25rem 0;
+      padding: 1rem 1.2rem;
+      border-left: 0.25rem solid var(--plan-color-accent);
+      background: var(--plan-color-accent-soft);
+    }
+
+    .plan-callout[data-tone="warning"] {
+      border-left-color: var(--plan-color-warning);
+      background: var(--plan-color-warning-soft);
+    }
+
+    .plan-callout[data-tone="risk"] {
+      border-left-color: var(--plan-color-risk);
+      background: var(--plan-color-risk-soft);
+    }
+
+    .plan-callout h3 {
+      margin: 0 0 0.4rem;
+    }
+
+    .plan-callout p {
+      margin: 0.3rem 0 0;
+    }
+
+    .plan-table-scroll {
+      max-width: 100%;
+      margin: 1.3rem 0;
+      overflow-x: auto;
+      border: 1px solid var(--plan-color-border);
+      border-radius: var(--plan-radius-small);
+    }
+
+    .plan-data-table {
+      width: 100%;
+      min-width: 40rem;
+      border-collapse: collapse;
+      background: var(--plan-color-paper);
+      font-size: 0.9rem;
+    }
+
+    .plan-data-table caption {
+      padding: 0.75rem 1rem;
+      color: var(--plan-color-muted);
+      font-weight: 700;
+      text-align: left;
+    }
+
+    .plan-data-table th,
+    .plan-data-table td {
+      padding: 0.72rem 0.9rem;
+      border-top: 1px solid var(--plan-color-border);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .plan-data-table th {
+      background: #f5f7fa;
+      font-weight: 750;
+    }
+
+    .plan-timeline {
+      display: grid;
+      gap: 0;
+      max-width: var(--plan-prose-width);
+      margin: 1.4rem 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .plan-timeline-item {
+      position: relative;
+      padding: 0 0 1.45rem 2rem;
+      border-left: 1px solid var(--plan-color-border);
+    }
+
+    .plan-timeline-item:last-child {
+      padding-bottom: 0;
+    }
+
+    .plan-timeline-item::before {
+      position: absolute;
+      top: 0.35rem;
+      left: -0.42rem;
+      width: 0.72rem;
+      height: 0.72rem;
+      border: 0.14rem solid var(--plan-color-paper);
+      border-radius: 50%;
+      background: var(--plan-color-accent);
+      box-shadow: 0 0 0 0.08rem var(--plan-color-accent);
+      content: "";
+    }
+
+    .plan-timeline-date {
+      display: block;
+      color: var(--plan-color-accent);
+      font-family: var(--plan-font-data);
+      font-size: 0.8rem;
+      font-weight: 800;
+    }
+
+    .plan-timeline-item h3 {
+      margin: 0.2rem 0 0.4rem;
+    }
+
+    .plan-timeline-item p {
+      margin: 0.25rem 0 0;
+    }
+
+    .plan-checklist {
+      padding-left: 1.35rem;
+    }
+
+    .plan-checklist li {
+      margin: 0.35rem 0;
+    }
+
+    .plan-details {
+      max-width: 100%;
+      margin: 1rem 0;
+      border-top: 1px solid var(--plan-color-border);
+      border-bottom: 1px solid var(--plan-color-border);
+    }
+
+    .plan-details summary {
+      padding: 0.85rem 0;
+      color: var(--plan-color-accent);
+      cursor: pointer;
+      font-weight: 750;
+    }
+
+    .plan-details-body {
+      padding-bottom: 1rem;
+    }
+
+    .plan-footer {
+      padding: 1.5rem clamp(1.25rem, 4.5vw, 4rem);
+      border-top: 1px solid var(--plan-color-border);
+      color: var(--plan-color-muted);
+      font-size: 0.82rem;
+    }
+
+    .plan-footer p {
+      margin: 0.2rem 0;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (max-width: 60rem) {
+      .plan-metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 52rem) {
+      .plan-flow-step {
+        grid-template-columns: 1fr;
+      }
+
+      .plan-flow-index,
+      .plan-flow-title,
+      .plan-flow-detail {
+        grid-column: 1;
+        grid-row: auto;
+      }
+      .plan-page {
+        width: 100%;
+        margin: 0;
+        box-shadow: none;
+      }
+
+      .plan-meta-list,
+      .plan-decision-spine,
+      .plan-summary-grid,
+      .plan-scope-grid,
+      .plan-risk-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .plan-decision-step {
+        padding: 0.7rem 0 1.4rem 1.5rem;
+        border-top: 0;
+        border-left: 0.16rem solid var(--plan-color-accent);
+      }
+
+      .plan-decision-step::before {
+        top: 0.2rem;
+        left: -0.48rem;
+      }
+
+      .plan-layout {
+        grid-template-columns: 1fr;
+      }
+
+      .plan-toc {
+        position: static;
+        padding: 1.25rem 1.25rem;
+        border-right: 0;
+        border-bottom: 1px solid var(--plan-color-border);
+      }
+
+      .plan-toc-list {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+
+    @media print {
+      @page {
+        margin: 15mm;
+      }
+
+      html,
+      body {
+        background: #ffffff;
+      }
+
+      .plan-page {
+        width: auto;
+        margin: 0;
+        box-shadow: none;
+      }
+
+      .plan-toc {
+        display: none;
+      }
+
+      .plan-layout {
+        display: block;
+      }
+
+      .plan-hero,
+      .plan-content,
+      .plan-footer {
+        padding-right: 0;
+        padding-left: 0;
+      }
+
+      .plan-section,
+      .plan-summary-item,
+      .plan-scope-panel,
+      .plan-risk-item,
+      .plan-table-scroll,
+      .plan-details,
+      .plan-flow-step {
+        break-inside: avoid;
+      }
+
+      .plan-data-table {
+        min-width: 0;
+      }
+
+      .plan-data-table thead {
+        display: table-header-group;
+      }
+
+      a[href^="http"]::after {
+        color: var(--plan-color-muted);
+        font-family: var(--plan-font-data);
+        font-size: 0.75em;
+        content: " (" attr(href) ")";
+      }
+    }
+  </style>
+</head>
+<body>
+  <article class="plan-page">
+    <header class="plan-hero">
+      <div class="plan-eyebrow-row">
+        <span>計画案・技術選定メモ</span>
+        <span class="plan-status-chip">状態: レビュー待ち（Phase 0 承認前）</span>
+        <time datetime="2026-12-21">更新: 2026-12-21</time>
+      </div>
+
+      <h1>pi-loop-recovery 開発計画と Phase 0 開発基盤・CI 設計</h1>
+      <p class="plan-thesis">既存の <code>pi-loop-police</code> にループ検知を任せつつ、非破壊コンテキスト修復と <code>agent_settled</code> 基準の自動再開を担う Pi Package を TypeScript で構築します。まず Phase 0 でリンター、フォーマッター、型検査、CI を整備します。</p>
+
+      <dl class="plan-meta-list">
+        <div class="plan-meta-item">
+          <dt class="plan-meta-label">責任者</dt>
+          <dd class="plan-meta-value">リポジトリ所有者</dd>
+        </div>
+        <div class="plan-meta-item">
+          <dt class="plan-meta-label">対象期間</dt>
+          <dd class="plan-meta-value">Phase 0 〜 v1.0.0</dd>
+        </div>
+        <div class="plan-meta-item">
+          <dt class="plan-meta-label">今回の承認</dt>
+          <dd class="plan-meta-value">Phase 0 の開発依存追加と CI 設計</dd>
+        </div>
+        <div class="plan-meta-item">
+          <dt class="plan-meta-label">次の行動</dt>
+          <dd class="plan-meta-value">PR-01 で Biome・tsc・Vitest・CI を導入</dd>
+        </div>
+      </dl>
+
+      <ol class="plan-decision-spine" aria-label="判断から成果まで">
+        <li class="plan-decision-step">
+          <span class="plan-decision-label">今回決めること</span>
+          <p class="plan-decision-text">TypeScript と Biome v2・<code>tsc --noEmit</code>・Vitest・GitHub Actions CI を Phase 0 で導入する方針と依存追加を承認します。</p>
+        </li>
+        <li class="plan-decision-step">
+          <span class="plan-decision-label">次の節目</span>
+          <p class="plan-decision-text">PR-01 で品質ゲートと Windows テストを緑化し、PR-02 で <code>agent_settled</code> 再開と残留キューを実測します。</p>
+        </li>
+        <li class="plan-decision-step">
+          <span class="plan-decision-label">到達点</span>
+          <p class="plan-decision-text">手動「続き」送信 0回、ツール結果を失わない自動復帰パッケージ <code>pi-loop-recovery</code> を安定運用します。</p>
+        </li>
+      </ol>
+    </header>
+
+    <div class="plan-layout">
+      <nav class="plan-toc" aria-label="計画書の目次">
+        <p class="plan-toc-title">目次</p>
+        <ol class="plan-toc-list">
+          <li><a href="#summary">要約と今回の判断</a></li>
+          <li><a href="#root-cause">課題と根本原因</a></li>
+          <li><a href="#scope">対象範囲</a></li>
+          <li><a href="#toolchain">言語・Lint・CI 設計</a></li>
+          <li><a href="#architecture">構成と復帰戦略</a></li>
+          <li><a href="#roadmap">工程と PR 計画</a></li>
+          <li><a href="#risks">安全性とリスク</a></li>
+          <li><a href="#open-questions">未決事項・承認依頼</a></li>
+          <li><a href="#next-actions">次の行動</a></li>
+          <li><a href="#appendix">補足資料</a></li>
+        </ol>
+      </nav>
+
+      <main class="plan-content">
+        <section class="plan-section" id="summary" aria-labelledby="summary-heading">
+          <p class="plan-section-kicker">Summary</p>
+          <h2 id="summary-heading">要約と今回の判断</h2>
+          <p>構想段階の仮称 <code>pi-unloop</code> を <code>pi-loop-recovery</code> に統一し、コマンド <code>/loop-recovery</code> および設定ファイル <code>loop-recovery.json</code> として設計します。ローカルの Pi（<code>@earendil-works/pi-coding-agent</code> v1.10.0）と <code>pi-loop-police</code> v1.14.1 を調査した結果、自動再開が不発になる仕組みがコード上で特定できました。</p>
+
+          <dl class="plan-summary-grid">
+            <div class="plan-summary-item">
+              <dt class="plan-summary-label">役割分担（採用案 A）</dt>
+              <dd><code>pi-loop-police</code> が検知・中断・保護を担当し、<code>pi-loop-recovery</code> がコンテキスト修復・段階的復帰・自動再開を担当します。</dd>
+            </div>
+            <div class="plan-summary-item">
+              <dt class="plan-summary-label">開発基盤（Phase 0）</dt>
+              <dd>主言語は TypeScript（<code>jiti</code> 直接ロード）です。Biome v2、<code>tsc --noEmit</code>、Vitest、<code>prek</code>、GitHub Actions CI を最初に整備します。</dd>
+            </div>
+            <div class="plan-summary-item">
+              <dt class="plan-summary-label">期待する成果指標</dt>
+              <dd>手動「続き」送信を 11回から 0回へ減らし、自動再開率 95%以上と誤再開・二重送信・ツール結果欠落 0件を目標にします。</dd>
+            </div>
+            <div class="plan-summary-item">
+              <dt class="plan-summary-label">主要な制約</dt>
+              <dd><code>AGENTS.md</code> の規則により、<code>package.json</code> と <code>bun.lock</code> への開発依存追加は所有者の事前承認後に PR-01 で実施します。</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="plan-section" id="root-cause" aria-labelledby="root-cause-heading">
+          <p class="plan-section-kicker">Analysis &amp; Root Cause</p>
+          <h2 id="root-cause-heading">現状の課題と自動再開不発の根本原因</h2>
+          <p>対象セッション <code>01a2986c-88e3-749a-8070-038928cbeb02</code>（Fireworks <code>deepseek-v4p1-flash-1214-ultrafast</code>、<code>pi-loop-police</code> v1.14.1）では、68回の応答すべてがループ中断に終わり、通常終了は 0回でした。一方、手動で「続き」を送信した直後は 11回中 8回（72.7%）がツール呼び出しまで進んでいます。</p>
+
+          <div class="plan-metrics-grid" role="region" aria-label="対象セッションの主要数値">
+            <div class="plan-metric">
+              <p class="plan-metric-label">ループ中断</p>
+              <p class="plan-metric-value">12回</p>
+              <p class="plan-metric-note">68応答中（通常終了 0回）</p>
+            </div>
+            <div class="plan-metric">
+              <p class="plan-metric-label">手動「続き」送信</p>
+              <p class="plan-metric-value">11回</p>
+              <p class="plan-metric-note">目標: 0回</p>
+            </div>
+            <div class="plan-metric">
+              <p class="plan-metric-label">手動再開後の進展</p>
+              <p class="plan-metric-value">72.7%</p>
+              <p class="plan-metric-note">8 / 11回がツール到達</p>
+            </div>
+            <div class="plan-metric">
+              <p class="plan-metric-label">Semantic Loop 比率</p>
+              <p class="plan-metric-value">83.3%</p>
+              <p class="plan-metric-note">10 / 12回（残りは各1回）</p>
+            </div>
+          </div>
+
+          <h3>コード確認で特定した自動再開不発のフロー</h3>
+          <p><code>@earendil-works/pi-coding-agent</code> v1.10.0（<code>dist/core/agent-session.js</code> と <code>pi-agent-core/dist/agent-loop.js</code>）および <code>pi-loop-police</code> v1.14.1（<code>extensions/loop-police.ts</code>）を照合し、次のライフサイクル不一致を確認しました。</p>
+
+          <ol class="plan-flow" aria-label="message_end 内 sendMessage が不発になり agent_settled で起動する流れ">
+            <li class="plan-flow-step">
+              <span class="plan-flow-index">01 / message_update</span>
+              <span class="plan-flow-title"><code>ctx.abort()</code> を呼び出し</span>
+              <p class="plan-flow-detail">Pi 内部で <code>_agentRunAbortRequested = true</code> が設定されます。</p>
+            </li>
+            <li class="plan-flow-step">
+              <span class="plan-flow-index">02 / message_end</span>
+              <span class="plan-flow-title"><code>sendMessage()</code> を実行</span>
+              <p class="plan-flow-detail"><code>isStreaming</code>（<code>_isAgentRunActive</code>）がまだ <code>true</code> のため、<code>steeringQueue</code> に積むだけで終了します。</p>
+            </li>
+            <li class="plan-flow-step" data-state="dropped">
+              <span class="plan-flow-index">03 / agent-loop</span>
+              <span class="plan-flow-title">aborted でキュー未排出終了</span>
+              <p class="plan-flow-detail"><code>stopReason === "aborted"</code> により <code>steeringQueue</code> を排出せず <code>agent_end</code> へ進みます。</p>
+            </li>
+            <li class="plan-flow-step" data-state="dropped">
+              <span class="plan-flow-index">04 / _startRun</span>
+              <span class="plan-flow-title">後処理をスキップ</span>
+              <p class="plan-flow-detail"><code>_agentRunAbortRequested</code> が <code>true</code> のため新規ターンも履歴記録も起きません。</p>
+            </li>
+            <li class="plan-flow-step" data-state="fixed">
+              <span class="plan-flow-index">05 / agent_settled</span>
+              <span class="plan-flow-title">本パッケージの再開点</span>
+              <p class="plan-flow-detail"><code>_isAgentRunActive === false</code> で発火し、<code>_deferredSettledActions</code> 経由で安全に新規ターンを起動します。</p>
+            </li>
+          </ol>
+
+          <p><code>steeringQueue</code> に残留した <code>customType: "loop-police"</code> メッセージが次回ターン開始時に排出される挙動は未実測です。Phase 1（PR-02）で確認し、<code>context</code> イベントで除外します。</p>
+
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="再発に関する残りの仮説とループ内訳">
+            <table class="plan-data-table">
+              <caption>対象セッションのループ種類と再発仮説</caption>
+              <thead>
+                <tr>
+                  <th scope="col">区分</th>
+                  <th scope="col">項目</th>
+                  <th scope="col">回数・内容</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">ループ内訳</th>
+                  <td>Semantic Loop（意味的な思考の反復）</td>
+                  <td>10回（83.3%）</td>
+                </tr>
+                <tr>
+                  <th scope="row">ループ内訳</th>
+                  <td>Thinking Loop（文字列の反復）</td>
+                  <td>1回（8.3%）</td>
+                </tr>
+                <tr>
+                  <th scope="row">ループ内訳</th>
+                  <td>Semantic Output Loop（出力の意味的な反復）</td>
+                  <td>1回（8.3%）</td>
+                </tr>
+                <tr>
+                  <th scope="row">再発仮説</th>
+                  <td>コンテキスト汚染</td>
+                  <td>直前のループを除去しても、以前の推論や警告が再発を誘発する可能性があります。</td>
+                </tr>
+                <tr>
+                  <th scope="row">再発仮説</th>
+                  <td>モデル特性・警告文の影響</td>
+                  <td>同一コンテキストで同じ推論経路を選びやすい特性や、詳細な警告文が反復のきっかけになる可能性があります。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="plan-section" id="scope" aria-labelledby="scope-heading">
+          <p class="plan-section-kicker">Scope</p>
+          <h2 id="scope-heading">対象範囲</h2>
+          <p>初期バージョンは、今回のセッションで発生した 12回すべてをカバーする補完 Extension に限定します。</p>
+
+          <div class="plan-scope-grid">
+            <section class="plan-scope-panel" aria-labelledby="in-scope-heading">
+              <h3 id="in-scope-heading" class="plan-scope-label">含む（Phase 0 〜 Phase 2）</h3>
+              <ul>
+                <li>TypeScript・Biome v2・<code>tsc --noEmit</code>・Vitest・<code>prek</code>・GitHub Actions CI の整備（Phase 0）</li>
+                <li><code>message_end</code> から <code>agent_settled</code> までの実測と残留 <code>steeringQueue</code> 確認（Phase 1）</li>
+                <li><code>loop-police:detection</code> 連携による 4種類の生成ループと連続ループへの対応</li>
+                <li><code>context</code> イベントによる非破壊クリーニングと二重送信防止</li>
+                <li>Circuit Breaker、ユーザー中止優先、<code>/loop-recovery status|enable|disable</code></li>
+                <li>必須テストケース <code>T01</code> 〜 <code>T18</code>（モックプロバイダー＋実 Pi イベント処理）</li>
+              </ul>
+            </section>
+            <section class="plan-scope-panel" aria-labelledby="out-of-scope-heading">
+              <h3 id="out-of-scope-heading" class="plan-scope-label">含まない（初期版の対象外）</h3>
+              <ul>
+                <li>独自ループ検知アルゴリズムの実装（必要性確認後に v1.0.0 で再評価）</li>
+                <li>セッション JSONL ファイルの直接編集・物理削除</li>
+                <li>サンプリングパラメーター（<code>temperature</code>、<code>top_p</code> など）の変更</li>
+                <li>外部 LLM を使った要約・判定（通常時の追加 API コストは 0）</li>
+                <li>Tool Call Loop や Redundant Re-read への独自介入（既存ブロック処理を尊重）</li>
+                <li>ユーザー操作（Esc / Ctrl+C）、認証・レート制限・ネットワーク・上限超過エラー時の自動再開</li>
+              </ul>
+            </section>
+          </div>
+        </section>
+
+        <section class="plan-section" id="toolchain" aria-labelledby="toolchain-heading">
+          <p class="plan-section-kicker">Language, Linter &amp; CI</p>
+          <h2 id="toolchain-heading">必要なプログラミング言語・リンター・フォーマッター・CI 設計</h2>
+          <p>主言語は <strong>TypeScript（ESM、Node.js &gt;=22.19.0、パッケージ管理 <code>bun@1.3.6</code>）</strong> です。Pi v1.10.0 は <code>jiti</code>（v2.7.0）を介して <code>.ts</code> ファイルをビルド不要で直接読み込みます。ホスト提供 SDK（<code>@earendil-works/pi-coding-agent</code>、<code>@earendil-works/pi-agent-core</code>、<code>@earendil-works/pi-ai</code>、<code>@earendil-works/pi-tui</code>、<code>typebox</code>）は <code>peerDependencies</code>（<code>"*"</code>）と <code>devDependencies</code> にのみ宣言し、<code>dependencies</code> には置きません。補助言語として既存の Python <code>&gt;=3.12</code>（<code>uv</code> 管理）を <code>prek</code> と <code>.github/tests/*.py</code> 専用に維持します。</p>
+
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="TypeScript ツールチェーンの比較表">
+            <table class="plan-data-table">
+              <caption>リンター・フォーマッター・型検査・テスト基盤の比較</caption>
+              <thead>
+                <tr>
+                  <th scope="col">案</th>
+                  <th scope="col">構成</th>
+                  <th scope="col">利点</th>
+                  <th scope="col">欠点</th>
+                  <th scope="col">判定</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">案 1</th>
+                  <td>Biome v2（<code>@biomejs/biome</code>）+ <code>tsc --noEmit</code> + Vitest</td>
+                  <td>単一バイナリで高速に Lint と Format を実行でき、<code>biome ci</code> が非破壊検査を標準提供します。</td>
+                  <td>型情報を使う一部ルール（<code>noFloatingPromises</code> など）は発展途上のため <code>tsc --noEmit</code> 併用が前提です。</td>
+                  <td><span class="plan-tag" data-tone="accent">採用</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">案 2</th>
+                  <td>ESLint（<code>typescript-eslint</code>）+ Prettier + <code>tsc --noEmit</code> + Vitest</td>
+                  <td>型認識ルールとプラグイン生態系が最も成熟しています。</td>
+                  <td>設定と依存が多く、<code>bun.lock</code> と Dependabot の更新負荷が増えます。</td>
+                  <td><span class="plan-tag">不採用</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">案 3</th>
+                  <td>Oxlint + Oxfmt + <code>tsc --noEmit</code> + Vitest</td>
+                  <td>実行速度が非常に高いです。</td>
+                  <td>2 ツール構成で版管理と設定が分かれ、成熟度とルール一貫性のリスクが残ります。</td>
+                  <td><span class="plan-tag">不採用</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>具体設定と既存基盤との統合</h3>
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="採用する品質ツールと CI の仕様表">
+            <table class="plan-data-table">
+              <caption>Phase 0 で整備するスクリプト・フック・CI</caption>
+              <thead>
+                <tr>
+                  <th scope="col">領域</th>
+                  <th scope="col">ツール・ファイル</th>
+                  <th scope="col">主な設定・役割</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Linter / Formatter</th>
+                  <td><code>@biomejs/biome</code>（<code>biome.jsonc</code>）</td>
+                  <td><code>.ts</code>・<code>.json</code>・<code>.jsonc</code> を対象に <code>recommended</code> と <code>noExplicitAny</code>、<code>useExhaustiveSwitchCases</code>、<code>noFloatingPromises</code>、<code>noUnusedVariables</code>、<code>noUnusedImports</code>、<code>useImportType</code> を <code>error</code> 指定します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">型検査</th>
+                  <td><code>typescript</code>（<code>tsconfig.json</code>）</td>
+                  <td><code>tsc --noEmit</code>。<code>strict</code>、<code>noUncheckedIndexedAccess</code>、<code>exactOptionalPropertyTypes</code>、<code>noImplicitOverride</code>、<code>verbatimModuleSyntax</code> を有効化します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">テスト基盤</th>
+                  <td><code>vitest</code>（<code>vitest --run</code>）+ <code>jiti</code></td>
+                  <td>Pi 本体の実行系（Node.js <code>&gt;=22.19.0</code>）に揃え、単体・結合テストと拡張エントリの直接ロードを検証します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">統合コマンド</th>
+                  <td><code>package.json</code> の <code>bun run check</code></td>
+                  <td><code>lint:code</code>（<code>biome ci .</code>）→ <code>typecheck</code> → <code>lint:md</code> → <code>lint:docs</code> → <code>test</code>（<code>test:unit</code> + <code>test:workflows</code>）の順に実行します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">Git フック</th>
+                  <td><code>.pre-commit-config.yaml</code>（<code>prek</code>）</td>
+                  <td>既存スキャナ（<code>gitleaks</code>・<code>semgrep</code>・<code>zizmor</code>）の凍結リビジョンを維持し、<code>repo: local</code> に <code>biome-ci</code>・<code>typecheck</code>・<code>markdownlint</code>・<code>textlint</code> を追加します。<code>test_security_scanner_versions.py</code> も同期更新します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">GitHub Actions CI</th>
+                  <td><code>security-scan.yml</code> + <code>ci.yml</code> + <code>actions.lock</code></td>
+                  <td>PR 用 <code>security-scan.yml</code> に読み取り専用の <code>quality</code> ジョブ（Node 22、Bun、uv、<code>bun run check</code>、<code>jiti</code> 検証）を追加して <code>dependency-update-ci</code> の <code>needs</code> へ組み込みます。<code>main</code> push 用 <code>ci.yml</code> を新設し、<code>gh actions-lock</code> でコミット固定します。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><code>bunfig.toml</code> の <code>minimumReleaseAge = 604800</code>（7日間）と <code>pyproject.toml</code> の <code>exclude-newer = "7 days"</code> は変更せず維持します。</p>
+        </section>
+
+        <section class="plan-section" id="architecture" aria-labelledby="architecture-heading">
+          <p class="plan-section-kicker">Architecture &amp; Strategy</p>
+          <h2 id="architecture-heading">アーキテクチャ比較と段階的復帰戦略</h2>
+          <p><code>pi-loop-police</code> の補完 Extension（案 A）から着手し、Phase 1 の実測で制御不能な制約が見つかった場合のみ Fork（案 B）または独自実装（案 C）を検討します。</p>
+
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="アーキテクチャ選択肢の比較表">
+            <table class="plan-data-table">
+              <caption>アーキテクチャ 4 案の比較</caption>
+              <thead>
+                <tr>
+                  <th scope="col">案</th>
+                  <th scope="col">初期コスト</th>
+                  <th scope="col">保守コスト</th>
+                  <th scope="col">制御の自由度</th>
+                  <th scope="col">検知再利用</th>
+                  <th scope="col">競合リスク</th>
+                  <th scope="col">単独動作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">案 A: 補完 Extension（採用）</th>
+                  <td>低</td>
+                  <td>低〜中</td>
+                  <td>中</td>
+                  <td>高い</td>
+                  <td>あり（対策必須）</td>
+                  <td>非対応</td>
+                </tr>
+                <tr>
+                  <th scope="row">案 B: Fork</th>
+                  <td>中</td>
+                  <td>中〜高</td>
+                  <td>高</td>
+                  <td>高い</td>
+                  <td>低い</td>
+                  <td>対応</td>
+                </tr>
+                <tr>
+                  <th scope="row">案 C: 完全独自実装</th>
+                  <td>高</td>
+                  <td>高</td>
+                  <td>最高</td>
+                  <td>なし</td>
+                  <td>低い</td>
+                  <td>対応</td>
+                </tr>
+                <tr>
+                  <th scope="row">案 D: 上流修正 PR</th>
+                  <td>低〜中</td>
+                  <td>低</td>
+                  <td>低</td>
+                  <td>高い</td>
+                  <td>低い</td>
+                  <td>対象外</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Recovery Ladder（5 段階の復帰戦略）</h3>
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="5 段階の復帰戦略表">
+            <table class="plan-data-table">
+              <caption>連続ループ時に段階的に切り替える復帰戦略</caption>
+              <thead>
+                <tr>
+                  <th scope="col">段階</th>
+                  <th scope="col">名称</th>
+                  <th scope="col">主な処理</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Level 1</th>
+                  <td>Clean Resume</td>
+                  <td>ループ応答と警告を除外し、最小限の指示（<code>Continue the unfinished task from the last completed action.</code>）で再開します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">Level 2</th>
+                  <td>Action-oriented Resume</td>
+                  <td>直近の失敗試行も除外し、完了済み分析を繰り返さずに次の具体的行動を要求します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">Level 3</th>
+                  <td>Strategy Reset</td>
+                  <td>連続失敗した推論をまとめて除外し、別アプローチを要求します。対応モデルでは推論レベル低下をオプトインで許可します。</td>
+                </tr>
+                <tr>
+                  <th scope="row">Level 4</th>
+                  <td>Model Fallback</td>
+                  <td>明示設定時のみ別モデルへ切り替えます（<code>once</code> / <code>until-progress</code> / <code>until-complete</code> / <code>permanent</code>）。既定は無効です。</td>
+                </tr>
+                <tr>
+                  <th scope="row">Level 5</th>
+                  <td>Circuit Breaker</td>
+                  <td>上限到達で自動停止し、<code>/loop-recovery retry</code>・<code>status</code>・<code>disable</code> を案内します。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>進捗判定はファイル編集・新規作成・テスト結果変化を「強い進捗」、新規ファイル読込・異なる検索結果を「弱い進捗」、同一範囲の再読や同一エラーを「進捗なし」と分類し、<code>consecutiveAttempts</code>、<code>taskAttempts</code>、<code>windowAttempts</code> の 3 カウンターを分けて制限します。</p>
+        </section>
+
+        <section class="plan-section" id="roadmap" aria-labelledby="roadmap-heading">
+          <p class="plan-section-kicker">Roadmap &amp; PR Sequence</p>
+          <h2 id="roadmap-heading">実施フェーズと PR 分割・検証ゲート</h2>
+          <p>全 6 フェーズを 1 PR = 1 検証単位で順番に着地させます。依存のない変更は <code>main</code> から分岐し、前段のゲート通過後に次へ進みます。</p>
+
+          <ol class="plan-timeline">
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 0 / PR-01（承認ゲートあり）</span>
+              <h3>開発基盤・リンター・フォーマッター・CI の構築</h3>
+              <p>TypeScript、Biome v2、Vitest、<code>prek</code> ローカルフック、<code>security-scan.yml</code> の <code>quality</code> ジョブ、<code>ci.yml</code>、<code>actions.lock</code> を整備し、Windows ワークフローテストの 4 件失敗も修正します。</p>
+            </li>
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 1 / PR-02（依存: PR-01）</span>
+              <h3>原因調査・技術検証</h3>
+              <p><code>loop-police:detection</code> 購読、<code>message_end</code> 〜 <code>agent_settled</code> 順序、残留 <code>steeringQueue</code> の排出挙動、<code>context</code> と <code>context_edit</code> の再読込・Compaction 後維持、送信ペイロードを実測します。</p>
+            </li>
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 2（v0.1.0）/ PR-03（依存: PR-02・レビュー必須）</span>
+              <h3>MVP（自動再開・非破壊クリーンアップ）</h3>
+              <p>4 種類の生成ループ対応、二重送信防止、Circuit Breaker、ユーザー中止優先、<code>/loop-recovery status|enable|disable</code>、必須テスト <code>T01</code>〜<code>T18</code> を実装します。</p>
+            </li>
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 3（v0.2.0）/ PR-04（依存: PR-03）</span>
+              <h3>再発防止（段階的復帰・進捗判定・設定・統計）</h3>
+              <p>Level 1〜3 の復帰戦略、3 種類の再試行カウンター、モデル別設定、本文を含めない履歴保存、<code>/loop-recovery history|doctor|config|retry|cancel|reset</code> を実装します。</p>
+            </li>
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 4（v0.3.0）/ PR-05（依存: PR-04・レビュー必須）</span>
+              <h3>モデル適応型復帰</h3>
+              <p>オプトインの Model Fallback（Level 4）、推論レベル一時変更、成功率集計とコンテキスト長相関分析、必要時の Compaction 連携を追加します。</p>
+            </li>
+            <li class="plan-timeline-item">
+              <span class="plan-timeline-date">Phase 5（v1.0.0）/ PR-06（依存: PR-05・レビュー必須）</span>
+              <h3>安定版</h3>
+              <p>長時間自律タスクで検証し、対応 Pi バージョンと設定スキーマを安定化します。必要な場合のみ独自ループ検知を検討します。</p>
+            </li>
+          </ol>
+
+          <div class="plan-table-scroll" tabindex="0" role="region" aria-label="PR 分割と検証ゲートの表">
+            <table class="plan-data-table">
+              <caption>PR ごとの依存関係、変更対象、検証ゲート</caption>
+              <thead>
+                <tr>
+                  <th scope="col">PR</th>
+                  <th scope="col">依存</th>
+                  <th scope="col">主な変更ファイル</th>
+                  <th scope="col">検証ゲート（単体 / 実機 / 性能）</th>
+                  <th scope="col">承認・レビュー</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">PR-01</th>
+                  <td>なし</td>
+                  <td><code>package.json</code>、<code>bun.lock</code>、<code>tsconfig.json</code>、<code>biome.jsonc</code>、<code>vitest.config.ts</code>、<code>extensions/index.ts</code>、<code>.pre-commit-config.yaml</code>、<code>.github/</code></td>
+                  <td><code>bun run check</code>、<code>jiti</code> ロード、<code>prek</code>、意図的エラーでの赤確認、<code>actions.lock</code> 整合、Windows テスト修正確認。</td>
+                  <td><span class="plan-tag" data-tone="warning">事前承認必須</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">PR-02</th>
+                  <td>PR-01</td>
+                  <td><code>scripts/probe-lifecycle.*</code>、<code>docs/phase1-findings.md</code></td>
+                  <td>モックプロバイダー＋実 Pi でのイベント順序ログ、<code>steeringQueue</code> 残留実測、送信ペイロード比較。</td>
+                  <td><span class="plan-tag">任意</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">PR-03</th>
+                  <td>PR-02</td>
+                  <td><code>extensions/index.ts</code>、<code>src/detection/</code>、<code>src/recovery/controller.ts</code>、<code>src/context/sanitize.ts</code>、<code>src/commands.ts</code>、<code>src/ui.ts</code>、<code>tests/</code></td>
+                  <td><code>T01</code>〜<code>T18</code>、<code>pi -e ./extensions/index.ts</code> 起動、通常応答での追加 LLM 呼び出し 0回・<code>context</code> 遅延測定。</td>
+                  <td><span class="plan-tag" data-tone="warning">レビュー必須</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">PR-04</th>
+                  <td>PR-03</td>
+                  <td><code>src/recovery/strategy.ts</code>、<code>progress.ts</code>、<code>limits.ts</code>、<code>src/config.ts</code>、<code>src/statistics.ts</code>、<code>tests/</code></td>
+                  <td>戦略切替・進捗判定・設定優先順位テスト、<code>/loop-recovery doctor</code> 実機実行、匿名化フィクスチャ再生。</td>
+                  <td><span class="plan-tag">任意</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">PR-05</th>
+                  <td>PR-04</td>
+                  <td><code>src/recovery/fallback.ts</code>、<code>src/statistics.ts</code>、<code>tests/</code></td>
+                  <td>モデル切替・推論レベル変更テスト、プロジェクト設定からの外部フォールバック拒否確認。</td>
+                  <td><span class="plan-tag" data-tone="warning">レビュー必須</span></td>
+                </tr>
+                <tr>
+                  <th scope="row">PR-06</th>
+                  <td>PR-05</td>
+                  <td><code>README.md</code>、<code>docs/</code>、<code>CHANGELOG.md</code>、互換性テスト</td>
+                  <td>長時間自律タスク実機検証、設定スキーマ確定、対応 Pi 版の明示。</td>
+                  <td><span class="plan-tag" data-tone="warning">レビュー必須</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="plan-section" id="risks" aria-labelledby="risks-heading">
+          <p class="plan-section-kicker">Safety &amp; Risks</p>
+          <h2 id="risks-heading">安全性要件と主要リスク</h2>
+          <p>復帰とは、作業をやり直すことではなく、完了した作業を維持したまま続きを実行することと定義します。</p>
+
+          <div class="plan-risk-grid">
+            <article class="plan-risk-item">
+              <span class="plan-risk-label"><span class="plan-tag" data-tone="risk">重大</span> 副作用の二重実行</span>
+              <h3>完了済み操作の喪失</h3>
+              <p><code>git commit</code> 成功後にループして誤った巻き戻しを行うと、コミットや外部送信を再実行する危険があります。</p>
+              <p><strong>対応:</strong> <code>toolCall</code> と <code>toolResult</code> のペアを保持し、成否不明の副作用がある場合は自動再開せず停止します。</p>
+            </article>
+            <article class="plan-risk-item">
+              <span class="plan-risk-label"><span class="plan-tag" data-tone="risk">重大</span> 停止不能</span>
+              <h3>ユーザー中止時の誤再開</h3>
+              <p><code>stopReason === "aborted"</code> だけで再開すると、Esc や Ctrl+C で止められなくなります。</p>
+              <p><strong>対応:</strong> 信頼できる検知イベントを必須とし、ユーザー中止・セッション変更・リロード時は予約を即座に破棄します。</p>
+            </article>
+            <article class="plan-risk-item">
+              <span class="plan-risk-label"><span class="plan-tag" data-tone="warning">注意</span> 二重送信・無限再帰</span>
+              <h3>既存復帰処理との競合と課金増加</h3>
+              <p><code>pi-loop-police</code> との二重送信や復帰機能自身のループで API 課金が増大する恐れがあります。</p>
+              <p><strong>対応:</strong> <code>agent_settled</code> で既存再開を確認し、判別共用体の状態機械と 3 種類の再試行上限で最大 1回を保証します。</p>
+            </article>
+            <article class="plan-risk-item">
+              <span class="plan-risk-label"><span class="plan-tag" data-tone="warning">注意</span> 権限越境・情報漏洩</span>
+              <h3>プロジェクト設定によるフォールバックとログ</h3>
+              <p>信頼されない設定による別プロバイダー送信や、ログへの思考本文混入を防ぐ必要があります。</p>
+              <p><strong>対応:</strong> プロジェクト設定からの外部フォールバック有効化を禁止し、<code>ctx.isProjectTrusted()</code> 確認と <code>includeContent: false</code> 既定を徹底します。</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="plan-section" id="open-questions" aria-labelledby="open-questions-heading">
+          <p class="plan-section-kicker">Open Questions</p>
+          <h2 id="open-questions-heading">未決事項と承認依頼</h2>
+
+          <aside class="plan-callout" data-tone="warning" aria-labelledby="approval-deps-heading">
+            <h3 id="approval-deps-heading">要承認: Phase 0（PR-01）での開発依存パッケージ追加</h3>
+            <p><code>AGENTS.md</code> は承認なしの依存変更を禁止しています。<code>typescript</code>、<code>@biomejs/biome</code>、<code>vitest</code>、<code>@types/node</code>、および Pi ホスト SDK の <code>peerDependencies</code> / <code>devDependencies</code> 宣言を <code>package.json</code> と <code>bun.lock</code> に追加してよいか確認が必要です。</p>
+          </aside>
+
+          <aside class="plan-callout" data-tone="warning" aria-labelledby="windows-ci-heading">
+            <h3 id="windows-ci-heading">要確認: Windows 既存テスト失敗と <code>prek install</code> 制約</h3>
+            <p>現行 <code>main</code> 上の Windows 環境では、<code>C:\WINDOWS\system32\bash.exe</code>（<code>jq</code> 未導入の WSL）の優先解決と一時スクリプト CRLF 変換により、<code>.github/tests/test_dependabot_workflows.py</code> の 4 テストが失敗します（21 / 25 成功）。PR-01 で修正する前提です。また Git <code>2.49.0.windows.1</code> では worktree 単位の <code>prek install</code> が非対応（Git 2.54 以上が必要）なため、手動実行（<code>uv run prek run --files ...</code>）か承認後の <code>--scope repo</code> 運用を決める必要があります。</p>
+          </aside>
+
+          <aside class="plan-callout" data-tone="warning" aria-labelledby="unproven-phase1-heading">
+            <h3 id="unproven-phase1-heading">未実証: Phase 1 で実測する項目</h3>
+            <p><code>steeringQueue</code> に残留した <code>loop-police</code> メッセージが次回ターン開始時に排出される挙動、<code>context</code> フィルタリングが再読み込み・Compaction 後も維持されるか（<code>context_edit</code> 併用の要否）、および npm / GitHub 上の <code>pi-loop-recovery</code> 名前の空き状況は未確認です。</p>
+          </aside>
+        </section>
+
+        <section class="plan-section" id="next-actions" aria-labelledby="next-actions-heading">
+          <p class="plan-section-kicker">Next Actions</p>
+          <h2 id="next-actions-heading">次の行動</h2>
+          <ul class="plan-checklist">
+            <li>リポジトリ所有者が PR-01 の開発依存追加（<code>typescript</code>、<code>@biomejs/biome</code>、<code>vitest</code>、<code>@types/node</code>、Pi SDK の <code>peerDependencies</code>）を承認します。</li>
+            <li>承認後に PR-01 を別 worktree で実施し、<code>bun run check</code>、<code>jiti</code> ロード検査、<code>prek</code>、意図的エラーによるゲート赤確認、<code>gh actions-lock</code> 検証を通過させます。</li>
+            <li>PR-02（Phase 1）で <code>message_end</code> 〜 <code>agent_settled</code> の実測ログと残留 <code>steeringQueue</code> 挙動を記録し、案 A 継続を最終確定します。</li>
+            <li>PR-03（v0.1.0）から MVP 実装を開始し、<code>T01</code>〜<code>T18</code> と実機起動で自動復帰を検証します。</li>
+          </ul>
+        </section>
+
+        <section class="plan-section" id="appendix" aria-labelledby="appendix-heading">
+          <p class="plan-section-kicker">Appendix</p>
+          <h2 id="appendix-heading">補足資料</h2>
+          <p>詳細仕様は折りたたんで収録しています。正本は <a href="plan.md">docs/plan.md</a> です。</p>
+
+          <details class="plan-details">
+            <summary>必須テストケース T01〜T18 の一覧を見る</summary>
+            <div class="plan-details-body">
+              <div class="plan-table-scroll" tabindex="0" role="region" aria-label="必須テストケース T01 から T18 の一覧">
+                <table class="plan-data-table">
+                  <caption>モックプロバイダー＋実 Pi イベント処理で検証する 18 シナリオ</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">ID</th>
+                      <th scope="col">シナリオ</th>
+                      <th scope="col">期待結果</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><th scope="row">T01</th><td>Thinking Loop 発生</td><td>対象の思考を除去して自動再開します。</td></tr>
+                    <tr><th scope="row">T02</th><td>Semantic Loop 発生</td><td>自動再開します。</td></tr>
+                    <tr><th scope="row">T03</th><td>Output Loop 発生</td><td>正常な出力を保持し反復部分を除去します。</td></tr>
+                    <tr><th scope="row">T04</th><td>Semantic Output Loop 発生</td><td>正常な出力を保持し反復部分を除去します。</td></tr>
+                    <tr><th scope="row">T05</th><td>ユーザーが Esc で停止</td><td>再開しません。</td></tr>
+                    <tr><th scope="row">T06</th><td>既存 Extension が自動再開</td><td>二重送信しません。</td></tr>
+                    <tr><th scope="row">T07</th><td>同一検知イベントが複数回発生</td><td>1回だけ復帰します。</td></tr>
+                    <tr><th scope="row">T08</th><td>連続 3回の復帰失敗</td><td>設定された上限で停止します。</td></tr>
+                    <tr><th scope="row">T09</th><td>復帰待機中に新しいユーザー入力</td><td>自動復帰をキャンセルします。</td></tr>
+                    <tr><th scope="row">T10</th><td>復帰待機中にセッション変更</td><td>以前の復帰をキャンセルします。</td></tr>
+                    <tr><th scope="row">T11</th><td>ファイル編集成功後にループ</td><td>編集結果を保持します。</td></tr>
+                    <tr><th scope="row">T12</th><td>同じツール呼び出しの反復</td><td>再試行回数を不適切にリセットしません。</td></tr>
+                    <tr><th scope="row">T13</th><td>ツール実行の成否が不明</td><td>自動再開せず停止します。</td></tr>
+                    <tr><th scope="row">T14</th><td>通常のタスク実行</td><td>コンテキストを変更しません。</td></tr>
+                    <tr><th scope="row">T15</th><td>API エラーによる停止</td><td>ループ復帰を実行しません。</td></tr>
+                    <tr><th scope="row">T16</th><td>Extension のリロード</td><td>古い復帰予約を実行しません。</td></tr>
+                    <tr><th scope="row">T17</th><td>セッションの再読み込み</td><td>除外対象を復元し、勝手に再開しません。</td></tr>
+                    <tr><th scope="row">T18</th><td>複数の思考・出力ブロック</td><td>正常なブロックとツール構造を維持します。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
+          <details class="plan-details">
+            <summary><code>~/.pi/agent/loop-recovery.json</code> の設定例と統一識別子を見る</summary>
+            <div class="plan-details-body">
+              <pre class="plan-code"><code>{
+  "enabled": true,
+  "detection": { "source": "loop-police" },
+  "recovery": {
+    "maxConsecutiveAttempts": 3,
+    "maxAttemptsPerTask": 20,
+    "maxAttemptsPerMinute": 4,
+    "delayMs": 500,
+    "strategies": ["clean-resume", "action-resume", "strategy-reset"]
+  },
+  "context": {
+    "removeLoopMessages": true,
+    "removeRecoveryMessages": true,
+    "preserveToolResults": true
+  },
+  "fallback": { "enabled": false },
+  "models": {
+    "*deepseek-v4p1-flash*": {
+      "recovery": {
+        "maxConsecutiveAttempts": 4,
+        "maxAttemptsPerTask": 30,
+        "strategies": ["clean-resume", "action-resume", "strategy-reset", "strategy-reset"]
+      }
+    }
+  },
+  "ui": { "notifications": "compact", "showStatus": true },
+  "logging": { "enabled": true, "includeContent": false }
+}</code></pre>
+              <ul>
+                <li>パッケージ名: <code>pi-loop-recovery</code></li>
+                <li>コマンド: <code>/loop-recovery</code>（<code>status</code>、<code>enable</code>、<code>disable</code>、<code>retry</code>、<code>cancel</code>、<code>reset</code>、<code>history</code>、<code>config</code>、<code>doctor</code>）</li>
+                <li>グローバル設定: <code>~/.pi/agent/loop-recovery.json</code></li>
+                <li>プロジェクト設定: <code>&lt;cwd&gt;/&lt;CONFIG_DIR_NAME&gt;/loop-recovery.json</code>（<code>ctx.isProjectTrusted()</code> が <code>true</code> の場合のみ適用）</li>
+                <li><code>customType</code>: <code>"loop-recovery"</code>、<code>"loop-recovery:state"</code>、<code>"loop-recovery:history"</code></li>
+                <li>UI ステータスキー: <code>"loop-recovery"</code></li>
+              </ul>
+            </div>
+          </details>
+
+          <details class="plan-details">
+            <summary><code>package.json</code> のスクリプト設計案を見る</summary>
+            <div class="plan-details-body">
+              <div class="plan-table-scroll" tabindex="0" role="region" aria-label="package.json スクリプト設計表">
+                <table class="plan-data-table">
+                  <caption>Phase 0 で追加・整理するコマンド一覧</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">スクリプト</th>
+                      <th scope="col">コマンド</th>
+                      <th scope="col">役割</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><th scope="row"><code>format</code></th><td><code>biome check --write .</code></td><td>整形および自動修正を行います。</td></tr>
+                    <tr><th scope="row"><code>format:check</code></th><td><code>biome format .</code></td><td>フォーマット差分を検査します。</td></tr>
+                    <tr><th scope="row"><code>lint:code</code></th><td><code>biome ci .</code></td><td>Lint・Format・Import 整理を非破壊検査します。</td></tr>
+                    <tr><th scope="row"><code>lint:md</code></th><td><code>markdownlint-cli2 "**/*.md"</code></td><td>Markdown 構文を検査します（既存）。</td></tr>
+                    <tr><th scope="row"><code>lint:docs</code></th><td><code>textlint README.md AGENTS.md "docs/**/*.md"</code></td><td>日本語文書を検査します（既存）。</td></tr>
+                    <tr><th scope="row"><code>typecheck</code></th><td><code>tsc --noEmit</code></td><td>厳格な TypeScript 型検査を行います。</td></tr>
+                    <tr><th scope="row"><code>test:unit</code></th><td><code>vitest --run</code></td><td>Node.js 上で単体・結合テストを実行します。</td></tr>
+                    <tr><th scope="row"><code>test:workflows</code></th><td><code>uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests</code></td><td>ワークフローガードを検証します（既存）。</td></tr>
+                    <tr><th scope="row"><code>test</code></th><td><code>bun run test:unit &amp;&amp; bun run test:workflows</code></td><td>全テストを実行します。</td></tr>
+                    <tr><th scope="row"><code>check</code></th><td><code>bun run lint:code &amp;&amp; bun run typecheck &amp;&amp; bun run lint:md &amp;&amp; bun run lint:docs &amp;&amp; bun run test</code></td><td>統合検証コマンドです。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+        </section>
+      </main>
+    </div>
+
+    <footer class="plan-footer">
+      <p>原本: <a href="plan.md">docs/plan.md</a>（編集用の正本）</p>
+      <p>HTML 生成日時: <time datetime="2026-12-21">2026-12-21</time></p>
+      <p>この HTML は閲覧用です。内容を更新する場合は原本を変更し、HTML を再生成してください。</p>
+    </footer>
+  </article>
+</body>
+</html>

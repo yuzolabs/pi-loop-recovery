@@ -12,10 +12,8 @@ import {
   toSessionId,
 } from "./recovery-domain.ts";
 
-/** Custom session entry key storing recoverable extension state without entering LLM context. */
 export const LOOP_RECOVERY_STATE_ENTRY_TYPE = "loop-recovery:state";
 
-/** Custom session entry key storing privacy-safe detection and recovery history records. */
 export const LOOP_RECOVERY_HISTORY_ENTRY_TYPE = "loop-recovery:history";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -23,14 +21,19 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isNumberArray(value: unknown): value is number[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "number");
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item))
+  );
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-/** Parses persisted loop-recovery:state data safely at session reload boundaries. */
 export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntryData | null {
   if (!isPlainRecord(raw)) return null;
   if (raw["version"] !== 1) return null;
@@ -51,7 +54,9 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   const windowAttemptTimestampsMs = budgetRaw["windowAttemptTimestampsMs"];
   if (
     typeof consecutiveAttempts !== "number" ||
+    !Number.isFinite(consecutiveAttempts) ||
     typeof taskAttempts !== "number" ||
+    !Number.isFinite(taskAttempts) ||
     !isNumberArray(windowAttemptTimestampsMs)
   ) {
     return null;
@@ -73,6 +78,9 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   return {
     version: 1,
     enabled: raw["enabled"],
+    ...(typeof raw["enabledExplicit"] === "boolean"
+      ? { enabledExplicit: raw["enabledExplicit"] }
+      : {}),
     exclusionState,
     budget,
     handledDetectionKeys: [...handledDetectionKeys],
@@ -125,7 +133,6 @@ function isHistoryOutcome(value: string): value is RecoveryHistoryOutcome {
   return VALID_HISTORY_OUTCOMES.has(value);
 }
 
-/** Parses a persisted loop-recovery:history record while ignoring corrupted entries. */
 export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord | null {
   if (!isPlainRecord(raw)) return null;
   const timestamp = raw["timestamp"];
@@ -153,20 +160,21 @@ export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord
     modelId: typeof raw["modelId"] === "string" ? raw["modelId"] : null,
     loopEvent,
     strategy,
-    attemptNumber: typeof raw["attemptNumber"] === "number" ? raw["attemptNumber"] : 0,
-    recoveryDelayMs: typeof raw["recoveryDelayMs"] === "number" ? raw["recoveryDelayMs"] : 0,
-    excludedMessageCount:
-      typeof raw["excludedMessageCount"] === "number" ? raw["excludedMessageCount"] : 0,
+    attemptNumber: finiteNumberOr(raw["attemptNumber"], 0),
+    recoveryDelayMs: finiteNumberOr(raw["recoveryDelayMs"], 0),
+    excludedMessageCount: finiteNumberOr(raw["excludedMessageCount"], 0),
     outcome,
     progressed: typeof raw["progressed"] === "boolean" ? raw["progressed"] : null,
     fallbackUsed: raw["fallbackUsed"] === true,
-    contextPercent: typeof raw["contextPercent"] === "number" ? raw["contextPercent"] : null,
-    turnIndex: typeof raw["turnIndex"] === "number" ? raw["turnIndex"] : 0,
+    contextPercent:
+      typeof raw["contextPercent"] === "number" && Number.isFinite(raw["contextPercent"])
+        ? raw["contextPercent"]
+        : null,
+    turnIndex: finiteNumberOr(raw["turnIndex"], 0),
     thinkingLevel: typeof raw["thinkingLevel"] === "string" ? raw["thinkingLevel"] : null,
   };
 }
 
-/** Formats the Circuit Breaker stop notice instructing the user on manual recovery commands. */
 export function formatCircuitBreakerNotice(input: {
   reason: string;
   attempts: number;
@@ -187,7 +195,6 @@ export function formatCircuitBreakerNotice(input: {
   ].join("\n");
 }
 
-/** Groups recovery counts by context usage bucket for correlation analysis. */
 export function computeContextUsageBuckets(records: readonly RecoveryHistoryRecord[]): {
   low: number;
   medium: number;
@@ -212,7 +219,6 @@ export function computeContextUsageBuckets(records: readonly RecoveryHistoryReco
   return { low, medium, high, unknown };
 }
 
-/** Formats session statistics matching docs/plan.md FR-09 without including conversation text. */
 export function formatStatusReport(input: {
   enabled: boolean;
   machineState: RecoveryMachineState;
@@ -251,7 +257,6 @@ export function formatStatusReport(input: {
   ].join("\n");
 }
 
-/** Formats a compact history listing showing the latest recovery records. */
 export function formatHistoryReport(records: readonly RecoveryHistoryRecord[]): string {
   if (records.length === 0) {
     return "pi-loop-recovery - History\nNo detection or recovery records in this session.";
@@ -264,7 +269,6 @@ export function formatHistoryReport(records: readonly RecoveryHistoryRecord[]): 
   return ["pi-loop-recovery - Recent History", ...lines].join("\n");
 }
 
-/** Formats the /loop-recovery doctor compatibility and configuration diagnostic report. */
 export function formatDoctorReport(input: {
   sessionId: string;
   enabled: boolean;

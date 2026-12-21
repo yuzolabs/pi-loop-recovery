@@ -7,7 +7,6 @@ import {
   type ValidatedLoopDetection,
 } from "./recovery-domain.ts";
 
-/** Event bus channel name emitted by pi-loop-police on every detection. */
 export const LOOP_POLICE_DETECTION_CHANNEL = "loop-police:detection";
 
 const EVENT_CLASSIFICATIONS = {
@@ -41,7 +40,6 @@ function parseModelDescriptor(raw: unknown): ModelDescriptor | null {
   return { id, name, provider };
 }
 
-/** Parses and validates an untrusted loop-police:detection bus payload into a domain event. */
 export function parseLoopPoliceDetectionPayload(raw: unknown): ValidatedLoopDetection | null {
   if (!isPlainRecord(raw)) return null;
   const event = raw["event"];

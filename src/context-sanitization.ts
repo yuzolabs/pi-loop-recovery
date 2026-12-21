@@ -12,6 +12,7 @@ const THINKING_LOOP_MARKERS = [
   "[SEMANTIC LOOP — truncated by loop-police]",
   "[REDERIVED REASONING — trimmed by loop-police",
   "[REASONING STAGNATION — repeated reasoning removed by loop-police.]",
+  "[DOOM LOOP REASONING — removed from model context by loop-police.]",
 ] as const;
 
 const OUTPUT_LOOP_MARKERS = [
@@ -19,7 +20,6 @@ const OUTPUT_LOOP_MARKERS = [
   "[SEMANTIC OUTPUT LOOP — truncated by loop-police]",
 ] as const;
 
-/** Result returned by sanitizeLoopContextMessages after non-destructive filtering. */
 export interface ContextSanitizationResult {
   changed: boolean;
   excludedCount: number;
@@ -119,7 +119,6 @@ function sanitizeAssistantMessage(
   return { changed: true, dropped: false, message: sanitized };
 }
 
-/** Filters loop-tainted content and stale recovery messages without mutating stored session entries. */
 export function sanitizeLoopContextMessages(input: {
   messages: AgentMessage[];
   exclusionState: ContextExclusionState;

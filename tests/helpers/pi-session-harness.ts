@@ -45,7 +45,6 @@ const ZERO_USAGE: Usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-/** Model definition registered under the in-process mock provider. */
 export interface MockModelConfig {
   id: string;
   name: string;
@@ -53,7 +52,6 @@ export interface MockModelConfig {
   reasoning: boolean;
 }
 
-/** Default model mirroring the Fireworks DeepSeek model from the analyzed session. */
 export const DEFAULT_MOCK_MODEL: MockModelConfig = {
   id: "deepseek-v4p1-flash-1214-ultrafast",
   name: "Mock DeepSeek V4.1 Flash",
@@ -61,7 +59,6 @@ export const DEFAULT_MOCK_MODEL: MockModelConfig = {
   reasoning: true,
 };
 
-/** Secondary model used to exercise opt-in fallback behavior. */
 export const FALLBACK_MOCK_MODEL: MockModelConfig = {
   id: "mock-fallback-coder",
   name: "Mock Fallback Coder",
@@ -69,7 +66,6 @@ export const FALLBACK_MOCK_MODEL: MockModelConfig = {
   reasoning: true,
 };
 
-/** Recorded provider request sent through Pi's real AgentSession pipeline. */
 export interface RecordedProviderRequest {
   callNumber: number;
   provider: string;
@@ -78,7 +74,6 @@ export interface RecordedProviderRequest {
   messages: Message[];
 }
 
-/** Recorded lifecycle event emitted by real Pi hooks. */
 export interface RecordedLifecycleEvent {
   stage: string;
   role?: string | undefined;
@@ -91,7 +86,6 @@ export interface RecordedLifecycleEvent {
   outcome?: string | undefined;
 }
 
-/** Deterministic scripted response emitted by the mock streamSimple provider. */
 export type ScriptedTurn =
   | {
       kind: "thinking-loop";
@@ -143,7 +137,6 @@ export type ScriptedTurn =
       onStarted?: () => void;
     };
 
-/** Context passed to each scripted turn resolver. */
 export interface ScriptedTurnInput {
   callNumber: number;
   model: Model<Api>;
@@ -151,7 +144,6 @@ export interface ScriptedTurnInput {
   options: SimpleStreamOptions | undefined;
 }
 
-/** Options controlling creation of an isolated real Pi AgentSession harness. */
 export interface PiSessionHarnessOptions {
   loadLoopPolice?: boolean;
   extensionFactories?: ExtensionFactory[];
@@ -165,7 +157,6 @@ export interface PiSessionHarnessOptions {
   scriptedTurns: (input: ScriptedTurnInput) => ScriptedTurn;
 }
 
-/** Handle to a running real Pi test session and its captured telemetry. */
 export interface PiSessionHarness {
   session: AgentSession;
   agentDir: string;
@@ -400,12 +391,10 @@ function createScriptedStream(
   return stream;
 }
 
-/** Creates an isolated temporary directory for Pi agentDir or cwd state in tests. */
 export function createIsolatedTempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-/** Boots a real Pi AgentSession wired with an in-process mock provider and optional loop-police. */
 export async function createPiSessionHarness(
   options: PiSessionHarnessOptions,
 ): Promise<PiSessionHarness> {

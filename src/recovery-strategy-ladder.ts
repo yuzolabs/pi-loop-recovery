@@ -20,12 +20,10 @@ const STRATEGY_PROMPTS: Record<RecoveryStrategyId, string> = {
     "Continue the unfinished task using the completed tool results. Take the next concrete step directly.",
 };
 
-/** Returns the recovery prompt string for a given strategy level. */
 export function getRecoveryPromptForStrategy(strategy: RecoveryStrategyId): string {
   return STRATEGY_PROMPTS[strategy];
 }
 
-/** Steps reasoning effort down by one level without disabling thinking completely. */
 export function stepDownThinkingLevel(
   current: ThinkingLevel | undefined,
 ): ThinkingLevel | undefined {
@@ -79,7 +77,6 @@ function getConfiguredFallbackTarget(config: EffectiveRecoveryConfig): FallbackT
   };
 }
 
-/** Chooses the next recovery ladder action or trips the circuit breaker when limits are exceeded. */
 export function selectNextRecoveryAction(input: {
   budget: RetryBudgetState;
   config: EffectiveRecoveryConfig;

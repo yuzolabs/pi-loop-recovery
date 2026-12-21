@@ -10,10 +10,8 @@ import type {
   RecoveryStrategyId,
 } from "./recovery-domain.ts";
 
-/** Config filename used under ~/.pi/agent/ and trusted project config directories. */
 export const LOOP_RECOVERY_CONFIG_FILENAME = "loop-recovery.json";
 
-/** Default recovery configuration matching docs/plan.md FR-06. */
 export const DEFAULT_LOOP_RECOVERY_CONFIG: EffectiveRecoveryConfig = {
   enabled: true,
   detection: {
@@ -85,16 +83,17 @@ function isNotificationMode(value: unknown): value is NotificationMode {
   return value === "off" || value === "compact" || value === "verbose";
 }
 
-/** Result returned when parsing an untrusted configuration file. */
 export interface ParsedLoopRecoveryConfigResult {
   config: PartialLoopRecoveryConfig;
   warnings: string[];
 }
 
-/** Parses and validates raw JSON configuration while blocking project-level external fallback overrides. */
+const MAX_MODEL_OVERRIDE_DEPTH = 4;
+
 export function parseLoopRecoveryConfig(
   raw: unknown,
   scope: "global" | "project" | "session",
+  depth = 0,
 ): ParsedLoopRecoveryConfigResult {
   const warnings: string[] = [];
   if (!isPlainRecord(raw)) {
@@ -195,13 +194,19 @@ export function parseLoopRecoveryConfig(
 
   const modelsRaw = raw["models"];
   if (isPlainRecord(modelsRaw)) {
-    const models: Record<string, PartialLoopRecoveryConfig> = {};
-    for (const [pattern, entry] of Object.entries(modelsRaw)) {
-      const parsedEntry = parseLoopRecoveryConfig(entry, scope);
-      warnings.push(...parsedEntry.warnings);
-      models[pattern] = parsedEntry.config;
+    if (depth >= MAX_MODEL_OVERRIDE_DEPTH) {
+      warnings.push(
+        `Ignored nested ${scope} models overrides beyond depth ${MAX_MODEL_OVERRIDE_DEPTH}.`,
+      );
+    } else {
+      const models: Record<string, PartialLoopRecoveryConfig> = {};
+      for (const [pattern, entry] of Object.entries(modelsRaw)) {
+        const parsedEntry = parseLoopRecoveryConfig(entry, scope, depth + 1);
+        warnings.push(...parsedEntry.warnings);
+        models[pattern] = parsedEntry.config;
+      }
+      if (Object.keys(models).length > 0) out.models = models;
     }
-    if (Object.keys(models).length > 0) out.models = models;
   }
 
   const uiRaw = raw["ui"];
@@ -254,7 +259,6 @@ function matchesWildcardIgnoreCase(pattern: string, candidate: string): boolean 
   return pi === p.length;
 }
 
-/** Matches wildcard patterns containing * against either provider/modelId or bare modelId. */
 export function matchesModelPattern(pattern: string, model: ModelDescriptor): boolean {
   return (
     matchesWildcardIgnoreCase(pattern, `${model.provider}/${model.id}`) ||
@@ -345,7 +349,24 @@ function applyModelOverrides(
   return current;
 }
 
-/** Resolves effective settings in order: session > trusted project > model > global > defaults. */
+function stripFallbackRecursively(
+  config: PartialLoopRecoveryConfig,
+  depth = 0,
+): PartialLoopRecoveryConfig {
+  const copy: PartialLoopRecoveryConfig = { ...config };
+  delete copy.fallback;
+  if (copy.models !== undefined && depth < MAX_MODEL_OVERRIDE_DEPTH) {
+    const cleanedModels: Record<string, PartialLoopRecoveryConfig> = {};
+    for (const [pattern, entry] of Object.entries(copy.models)) {
+      cleanedModels[pattern] = stripFallbackRecursively(entry, depth + 1);
+    }
+    copy.models = cleanedModels;
+  } else if (copy.models !== undefined) {
+    delete copy.models;
+  }
+  return copy;
+}
+
 export function resolveEffectiveConfig(input: {
   globalConfig: PartialLoopRecoveryConfig | undefined;
   projectConfig: PartialLoopRecoveryConfig | undefined;
@@ -357,8 +378,7 @@ export function resolveEffectiveConfig(input: {
   merged = applyModelOverrides(merged, input.globalConfig?.models, input.activeModel);
 
   if (input.projectTrusted && input.projectConfig !== undefined) {
-    const projectWithoutFallback: PartialLoopRecoveryConfig = { ...input.projectConfig };
-    delete projectWithoutFallback.fallback;
+    const projectWithoutFallback = stripFallbackRecursively(input.projectConfig);
     merged = mergePartialConfig(merged, projectWithoutFallback);
     merged = applyModelOverrides(merged, projectWithoutFallback.models, input.activeModel);
   }
@@ -387,7 +407,6 @@ function loadConfigFile(
   }
 }
 
-/** Loaded global and optional trusted project configuration files plus validation warnings. */
 export interface LoadedConfigBundle {
   globalConfig: PartialLoopRecoveryConfig;
   projectConfig: PartialLoopRecoveryConfig;
@@ -396,7 +415,6 @@ export interface LoadedConfigBundle {
   projectPath: string;
 }
 
-/** Loads global (~/.pi/agent/loop-recovery.json) and, when trusted, project-local config files. */
 export function loadLoopRecoveryConfigs(input: {
   cwd: string;
   projectTrusted: boolean;

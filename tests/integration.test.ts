@@ -235,7 +235,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
   });
 
   it("T08: trips Circuit Breaker after 3 consecutive failed recoveries", async () => {
-    const notices: string[] = [];
     harness = await createPiSessionHarness({
       extensionFactories: [
         (pi) =>
@@ -246,13 +245,9 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
       scriptedTurns: () => ({ kind: "semantic-loop" }),
     });
 
-    const origNotify = harness.session.extensionRunner;
-    void origNotify;
-    // Capture custom state entries verifying suspended transition after 3 recoveries.
     await harness.session.prompt("Run T08");
     await harness.waitForSettledIdle(200);
 
-    // 1 initial run + 3 recovery attempts = 4 total provider requests
     expect(harness.providerRequests).toHaveLength(4);
     const stateEntries = harness.session.sessionManager
       .getBranch()
@@ -263,7 +258,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
         ? (lastState.data as { suspendedReason: string | null }).suspendedReason
         : null,
     ).toContain("maxConsecutiveAttempts");
-    void notices;
   });
 
   it("T09: cancels pending auto-resume when new user input arrives during wait window", async () => {
@@ -303,7 +297,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     });
 
     await harness.session.prompt("Run T10");
-    // Simulate session_before_switch firing before the delayed timer executes.
     await harness.session.extensionRunner.emit({
       type: "session_before_switch",
       reason: "new",
@@ -389,7 +382,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     await harness.session.prompt("Keep reading same range");
     await harness.waitForSettledIdle(150);
 
-    // call 1 (read) -> call 2 (loop, attempt 1) -> call 3 (same read, no reset) -> call 4 (loop, attempt 2) -> call 5? No: budget reached after attempt 2!
     const historyEntries = harness.session.sessionManager
       .getBranch()
       .filter((entry) => entry.type === "custom" && entry.customType === "loop-recovery:history");
@@ -414,7 +406,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
         }
         signal?.addEventListener("abort", () => resolve(), { once: true });
       });
-      // Simulate aborting before tool_execution_end cleanly commits
       return { content: [{ type: "text", text: "interrupted" }], details: undefined };
     });
 
@@ -578,7 +569,6 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     });
 
     await harness.waitForSettledIdle(120);
-    // Must NOT auto-resume on reload alone.
     expect(harness.providerRequests).toHaveLength(0);
 
     await harness.session.prompt("Continue manually");

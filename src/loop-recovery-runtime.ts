@@ -54,6 +54,7 @@ import {
 import { selectNextRecoveryAction } from "./recovery-strategy-ladder.ts";
 
 const SUBCOMMANDS = [
+  "help",
   "status",
   "enable",
   "disable",
@@ -65,10 +66,8 @@ const SUBCOMMANDS = [
   "doctor",
 ] as const;
 
-/** Custom message type emitted when pi-loop-recovery automatically resumes a turn. */
 export const LOOP_RECOVERY_MESSAGE_TYPE = "loop-recovery";
 
-/** Custom status bar key registered with ctx.ui.setStatus(). */
 export const LOOP_RECOVERY_STATUS_KEY = "loop-recovery";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -104,13 +103,11 @@ function isModelAllowedByScope(ctx: ExtensionContext, target: FallbackTarget): b
   );
 }
 
-/** Optional factory overrides enabling deterministic clock/config control in unit and integration tests. */
 export interface LoopRecoveryRuntimeOptions {
   nowMs?: () => number;
   configOverrides?: PartialLoopRecoveryConfig;
 }
 
-/** Registers the pi-loop-recovery extension hooks and /loop-recovery commands on Pi's ExtensionAPI. */
 export function registerLoopRecoveryExtension(
   pi: ExtensionAPI,
   options: LoopRecoveryRuntimeOptions = {},
@@ -133,11 +130,14 @@ export function registerLoopRecoveryExtension(
   let activeAttemptId: RecoveryAttemptId | null = null;
   let lastRecoveryAttemptId: RecoveryAttemptId | null = null;
   let lastExcludedMessageCount = 0;
+  let lastAbortedAssistantTimestamp: number | undefined;
   let userCancelled = false;
   let hasUncertainSideEffects = false;
   let activeUiPromptCount = 0;
   let loopPoliceSeen = false;
   let currentTurnHasStrongProgress = false;
+  let enabledExplicit = false;
+  let fallbackUnavailableInTask = false;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeTerminalInput: (() => void) | undefined;
   let latestContext: ExtensionContext | undefined;
@@ -201,6 +201,7 @@ export function registerLoopRecoveryExtension(
     const data: LoopRecoveryStateEntryData = {
       version: 1,
       enabled: cfg.enabled,
+      enabledExplicit,
       exclusionState: {
         excludedAssistantTimestamps: [...exclusionState.excludedAssistantTimestamps],
         excludedRecoveryAttemptIds: [...exclusionState.excludedRecoveryAttemptIds],
@@ -310,9 +311,26 @@ export function registerLoopRecoveryExtension(
               : false;
       if (shouldRestore) {
         const restoreTarget = originalModel;
-        fallbackActive = false;
-        originalModel = undefined;
-        await pi.setModel(restoreTarget);
+        try {
+          const restored = await pi.setModel(restoreTarget);
+          if (restored) {
+            fallbackActive = false;
+            originalModel = undefined;
+          } else {
+            notify(
+              ctx,
+              `loop-recovery: failed to restore original model ${restoreTarget.provider}/${restoreTarget.id}`,
+              "warning",
+            );
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          notify(
+            ctx,
+            `loop-recovery: error restoring original model ${restoreTarget.provider}/${restoreTarget.id}: ${message}`,
+            "warning",
+          );
+        }
       }
     }
 
@@ -358,7 +376,8 @@ export function registerLoopRecoveryExtension(
       handledDetectionKeys = new Set(restoredState.handledDetectionKeys);
       suspendedReason = restoredState.suspendedReason;
       lastCompletedAction = restoredState.lastCompletedAction;
-      if (options.configOverrides?.enabled === undefined) {
+      enabledExplicit = restoredState.enabledExplicit === true;
+      if (enabledExplicit && options.configOverrides?.enabled === undefined) {
         sessionOverrides = { ...sessionOverrides, enabled: restoredState.enabled };
       }
       if (restoredState.suspendedReason !== null) {
@@ -370,7 +389,12 @@ export function registerLoopRecoveryExtension(
           lastCompletedAction,
           suspendedAtMs: nowMs(),
         };
+      } else {
+        machineState = { kind: "idle" };
       }
+    } else {
+      enabledExplicit = false;
+      machineState = { kind: "idle" };
     }
   };
 
@@ -379,49 +403,118 @@ export function registerLoopRecoveryExtension(
     unsubscribeTerminalInput = undefined;
   };
 
+  const recordAbortedAssistantExclusion = (timestamp: number) => {
+    if (!exclusionState.excludedAssistantTimestamps.includes(timestamp)) {
+      exclusionState.excludedAssistantTimestamps.push(timestamp);
+    }
+    if (
+      lastRecoveryAttemptId !== null &&
+      !exclusionState.excludedRecoveryAttemptIds.includes(lastRecoveryAttemptId)
+    ) {
+      exclusionState.excludedRecoveryAttemptIds.push(lastRecoveryAttemptId);
+    }
+  };
+
+  const tripCircuitBreaker = (
+    targetCtx: ExtensionContext,
+    detection: ValidatedLoopDetection,
+    reason: string,
+    outcome: RecoveryHistoryOutcome,
+  ) => {
+    suspendedReason = reason;
+    machineState = {
+      kind: "suspended",
+      reason,
+      detection,
+      attempts: budget.consecutiveAttempts,
+      lastCompletedAction,
+      suspendedAtMs: nowMs(),
+    };
+    persistState(targetCtx);
+    recordHistory(targetCtx, {
+      detection,
+      strategy: "circuit-breaker",
+      attemptNumber: budget.consecutiveAttempts,
+      recoveryDelayMs: 0,
+      outcome,
+      fallbackUsed: false,
+      progressed: false,
+    });
+    setStatus(targetCtx, "Recovery limit reached · /loop-recovery status");
+    notify(
+      targetCtx,
+      formatCircuitBreakerNotice({
+        reason,
+        attempts: budget.consecutiveAttempts,
+        modelId: targetCtx.model?.id ?? detection.model?.id ?? null,
+        lastCompletedAction,
+      }),
+      "warning",
+    );
+  };
+
+  const canStillExecuteRecovery = (
+    targetCtx: ExtensionContext,
+    waiting: Extract<RecoveryMachineState, { kind: "waiting" }>,
+    allowModelChangeLeaf = false,
+  ):
+    | { ok: true; cfg: EffectiveRecoveryConfig }
+    | { ok: false; outcome?: RecoveryHistoryOutcome } => {
+    if (machineState.kind !== "waiting" || machineState.attemptId !== waiting.attemptId) {
+      return { ok: false };
+    }
+    if (activeGeneration !== waiting.generation) {
+      return { ok: false };
+    }
+    const cfg = getEffectiveConfig(targetCtx);
+    if (!cfg.enabled) {
+      machineState = { kind: "idle" };
+      return { ok: false };
+    }
+    if (targetCtx.sessionManager.getSessionId() !== waiting.detection.sessionId) {
+      return { ok: false, outcome: "skipped-session-changed" };
+    }
+    const leafId = targetCtx.sessionManager.getLeafId();
+    const leafMatchesModelSwitch =
+      allowModelChangeLeaf &&
+      waiting.fallbackTarget !== undefined &&
+      targetCtx.sessionManager.getBranch().at(-1)?.type === "model_change" &&
+      targetCtx.model?.provider === waiting.fallbackTarget.provider &&
+      targetCtx.model?.id === waiting.fallbackTarget.modelId;
+    if (
+      (leafId !== waiting.settledLeafId && !leafMatchesModelSwitch) ||
+      runSequence !== waiting.runSequence ||
+      !targetCtx.isIdle()
+    ) {
+      return { ok: false, outcome: "skipped-existing-resume" };
+    }
+    if (userCancelled) {
+      return { ok: false, outcome: "skipped-user-abort" };
+    }
+    if (activeUiPromptCount > 0) {
+      return { ok: false, outcome: "cancelled" };
+    }
+    if (inFlightToolCalls.size > 0 || hasUncertainSideEffects) {
+      return { ok: false, outcome: "skipped-uncertain-tool" };
+    }
+    return { ok: true, cfg };
+  };
+
   const executeRecoveryAttempt = async (
     targetCtx: ExtensionContext,
     waiting: Extract<RecoveryMachineState, { kind: "waiting" }>,
   ): Promise<void> => {
-    if (machineState.kind !== "waiting" || machineState.attemptId !== waiting.attemptId) return;
-    if (activeGeneration !== waiting.generation) return;
-
-    const cfg = getEffectiveConfig(targetCtx);
-    if (!cfg.enabled) {
-      machineState = { kind: "idle" };
+    const initialCheck = canStillExecuteRecovery(targetCtx, waiting);
+    if (!initialCheck.ok) {
+      if (initialCheck.outcome !== undefined) {
+        cancelPendingRecovery(targetCtx, initialCheck.outcome, false);
+      }
       return;
     }
-
-    if (targetCtx.sessionManager.getSessionId() !== waiting.detection.sessionId) {
-      cancelPendingRecovery(targetCtx, "skipped-session-changed", false);
-      return;
-    }
-
-    if (
-      targetCtx.sessionManager.getLeafId() !== waiting.settledLeafId ||
-      runSequence !== waiting.runSequence ||
-      !targetCtx.isIdle()
-    ) {
-      cancelPendingRecovery(targetCtx, "skipped-existing-resume", false);
-      return;
-    }
-
-    if (userCancelled) {
-      cancelPendingRecovery(targetCtx, "skipped-user-abort", false);
-      return;
-    }
-
-    if (activeUiPromptCount > 0) {
-      cancelPendingRecovery(targetCtx, "cancelled", false);
-      return;
-    }
-
-    if (inFlightToolCalls.size > 0 || hasUncertainSideEffects) {
-      cancelPendingRecovery(targetCtx, "skipped-uncertain-tool", false);
-      return;
-    }
+    const cfg = initialCheck.cfg;
 
     let fallbackUsed = false;
+    let previousModelBeforeSwitch: Model<Api> | undefined;
     if (waiting.fallbackTarget !== undefined) {
       if (isModelAllowedByScope(targetCtx, waiting.fallbackTarget)) {
         const targetModel = targetCtx.modelRegistry.find(
@@ -429,15 +522,29 @@ export function registerLoopRecoveryExtension(
           waiting.fallbackTarget.modelId,
         );
         if (targetModel !== undefined) {
-          originalModel = targetCtx.model;
-          const switched = await pi.setModel(targetModel);
-          if (switched) {
-            fallbackActive = true;
-            fallbackUsed = true;
-          } else {
+          previousModelBeforeSwitch = targetCtx.model;
+          originalModel = previousModelBeforeSwitch;
+          try {
+            const switched = await pi.setModel(targetModel);
+            if (switched) {
+              fallbackActive = true;
+              fallbackUsed = true;
+            } else {
+              originalModel = undefined;
+              fallbackUnavailableInTask = true;
+            }
+          } catch (error) {
             originalModel = undefined;
+            fallbackUnavailableInTask = true;
+            const message = error instanceof Error ? error.message : String(error);
+            notify(
+              targetCtx,
+              `loop-recovery: failed to switch to fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId}: ${message}`,
+              "warning",
+            );
           }
         } else {
+          fallbackUnavailableInTask = true;
           notify(
             targetCtx,
             `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} not found`,
@@ -445,11 +552,39 @@ export function registerLoopRecoveryExtension(
           );
         }
       } else {
+        fallbackUnavailableInTask = true;
         notify(
           targetCtx,
           `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} is outside scoped models`,
           "warning",
         );
+      }
+
+      const postSwitchCheck = canStillExecuteRecovery(targetCtx, waiting, fallbackUsed);
+      if (!postSwitchCheck.ok) {
+        if (fallbackUsed && previousModelBeforeSwitch !== undefined) {
+          fallbackActive = false;
+          originalModel = undefined;
+          try {
+            await pi.setModel(previousModelBeforeSwitch);
+          } catch {
+            void 0;
+          }
+        }
+        if (postSwitchCheck.outcome !== undefined) {
+          cancelPendingRecovery(targetCtx, postSwitchCheck.outcome, false);
+        }
+        return;
+      }
+
+      if (!fallbackUsed && budget.consecutiveAttempts >= cfg.recovery.maxConsecutiveAttempts) {
+        tripCircuitBreaker(
+          targetCtx,
+          waiting.detection,
+          `Reached maxConsecutiveAttempts (${cfg.recovery.maxConsecutiveAttempts}) and fallback model is unavailable.`,
+          "suspended",
+        );
+        return;
       }
     }
 
@@ -520,12 +655,15 @@ export function registerLoopRecoveryExtension(
     toolCallMeta = new Map();
     activeAttemptId = null;
     lastRecoveryAttemptId = null;
+    lastExcludedMessageCount = 0;
+    lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
     hasUncertainSideEffects = false;
     activeUiPromptCount = 0;
     currentTurnHasStrongProgress = false;
     originalModel = undefined;
     fallbackActive = false;
+    fallbackUnavailableInTask = false;
     originalThinkingLevel = undefined;
     thinkingSteppedDown = false;
 
@@ -559,6 +697,24 @@ export function registerLoopRecoveryExtension(
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
+  pi.on("session_before_tree", (_event, ctx) => {
+    activeGeneration += 1;
+    cancelPendingRecovery(ctx, "skipped-session-changed", false);
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    latestContext = ctx;
+    activeAttemptId = null;
+    lastRecoveryAttemptId = null;
+    lastExcludedMessageCount = 0;
+    lastAbortedAssistantTimestamp = undefined;
+    userCancelled = false;
+    hasUncertainSideEffects = false;
+    inFlightToolCalls.clear();
+    toolCallMeta.clear();
+    restoreFromSessionBranch(ctx);
+  });
+
   pi.on("session_shutdown", (_event, ctx) => {
     activeGeneration += 1;
     clearPendingTimer();
@@ -587,6 +743,9 @@ export function registerLoopRecoveryExtension(
     if (detection === null) return;
     loopPoliceSeen = true;
 
+    const currentSessionId = latestContext?.sessionManager.getSessionId();
+    if (currentSessionId !== undefined && detection.sessionId !== currentSessionId) return;
+
     if (handledDetectionKeys.has(detection.dedupeKey)) return;
     if (
       machineState.kind === "detected" &&
@@ -607,14 +766,18 @@ export function registerLoopRecoveryExtension(
     }
     if (userCancelled) return;
 
-    if (inFlightToolCalls.size > 0) {
+    if (inFlightToolCalls.size > 0 && detection.classification === "recoverable-stream") {
       hasUncertainSideEffects = true;
+    }
+
+    if (lastAbortedAssistantTimestamp !== undefined) {
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp);
     }
 
     machineState = {
       kind: "detected",
       detection,
-      abortedAssistantTimestamp: undefined,
+      abortedAssistantTimestamp: lastAbortedAssistantTimestamp,
       detectedAtMs: nowMs(),
     };
     setStatus(latestContext, `Loop detected (${detection.event}) · Preparing recovery`);
@@ -624,6 +787,8 @@ export function registerLoopRecoveryExtension(
     latestContext = ctx;
     runSequence += 1;
     currentTurnHasStrongProgress = false;
+    lastExcludedMessageCount = 0;
+    lastAbortedAssistantTimestamp = undefined;
 
     if (event.messageType === "user") {
       if (machineState.kind === "waiting" || machineState.kind === "detected") {
@@ -633,6 +798,7 @@ export function registerLoopRecoveryExtension(
       progressSnapshot = createEmptyProgressTracker();
       userCancelled = false;
       hasUncertainSideEffects = false;
+      fallbackUnavailableInTask = false;
       inFlightToolCalls.clear();
       toolCallMeta.clear();
       lastCompletedAction = null;
@@ -661,6 +827,7 @@ export function registerLoopRecoveryExtension(
     latestContext = ctx;
     currentTurnIndex = event.turnIndex;
     currentTurnHasStrongProgress = false;
+    lastAbortedAssistantTimestamp = undefined;
   });
 
   pi.on("tool_execution_start", (event, ctx) => {
@@ -679,7 +846,11 @@ export function registerLoopRecoveryExtension(
     inFlightToolCalls.delete(event.toolCallId);
 
     const resultText = extractResultText(event.result);
-    if (machineState.kind === "detected" || (event.isError && /\babort(ed)?\b/i.test(resultText))) {
+    if (
+      (machineState.kind === "detected" &&
+        machineState.detection.classification === "recoverable-stream") ||
+      (event.isError && /\babort(ed)?\b/i.test(resultText))
+    ) {
       hasUncertainSideEffects = true;
     }
 
@@ -713,16 +884,9 @@ export function registerLoopRecoveryExtension(
     }
 
     if (event.message.stopReason === "aborted") {
+      lastAbortedAssistantTimestamp = event.message.timestamp;
       if (machineState.kind === "detected") {
-        if (!exclusionState.excludedAssistantTimestamps.includes(event.message.timestamp)) {
-          exclusionState.excludedAssistantTimestamps.push(event.message.timestamp);
-        }
-        if (
-          lastRecoveryAttemptId !== null &&
-          !exclusionState.excludedRecoveryAttemptIds.includes(lastRecoveryAttemptId)
-        ) {
-          exclusionState.excludedRecoveryAttemptIds.push(lastRecoveryAttemptId);
-        }
+        recordAbortedAssistantExclusion(event.message.timestamp);
         machineState = {
           ...machineState,
           abortedAssistantTimestamp: event.message.timestamp,
@@ -749,7 +913,10 @@ export function registerLoopRecoveryExtension(
       config: cfg,
       activeAttemptId,
     });
-    if (!result.changed) return undefined;
+    if (!result.changed) {
+      lastExcludedMessageCount = 0;
+      return undefined;
+    }
     lastExcludedMessageCount = result.excludedCount;
     return { messages: result.messages };
   });
@@ -789,8 +956,17 @@ export function registerLoopRecoveryExtension(
       return;
     }
 
-    if (!event.aborted && detection.classification === "recoverable-stream") {
+    if (
+      event.aborted &&
+      lastAbortedAssistantTimestamp !== undefined &&
+      machineState.kind === "detected"
+    ) {
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp);
+    }
+
+    if (!event.aborted) {
       machineState = { kind: "idle" };
+      lastAbortedAssistantTimestamp = undefined;
       return;
     }
 
@@ -810,42 +986,18 @@ export function registerLoopRecoveryExtension(
       activeModel: toModelDescriptor(ctx.model),
       currentThinkingLevel: ctx.thinkingLevel,
       hasUncertainSideEffects,
-      fallbackAlreadyActive: fallbackActive,
+      fallbackAlreadyActive: fallbackActive || fallbackUnavailableInTask,
       nowMs: nowMs(),
     });
 
     handledDetectionKeys.add(detection.dedupeKey);
 
     if (action.kind === "suspend") {
-      suspendedReason = action.reason;
-      machineState = {
-        kind: "suspended",
-        reason: action.reason,
-        detection,
-        attempts: budget.consecutiveAttempts,
-        lastCompletedAction,
-        suspendedAtMs: nowMs(),
-      };
-      persistState(ctx);
-      recordHistory(ctx, {
-        detection,
-        strategy: "circuit-breaker",
-        attemptNumber: budget.consecutiveAttempts,
-        recoveryDelayMs: 0,
-        outcome: hasUncertainSideEffects ? "skipped-uncertain-tool" : "suspended",
-        fallbackUsed: false,
-        progressed: false,
-      });
-      setStatus(ctx, "Recovery limit reached · /loop-recovery status");
-      notify(
+      tripCircuitBreaker(
         ctx,
-        formatCircuitBreakerNotice({
-          reason: action.reason,
-          attempts: budget.consecutiveAttempts,
-          modelId: ctx.model?.id ?? detection.model?.id ?? null,
-          lastCompletedAction,
-        }),
-        "warning",
+        detection,
+        action.reason,
+        hasUncertainSideEffects ? "skipped-uncertain-tool" : "suspended",
       );
       return;
     }
@@ -854,6 +1006,12 @@ export function registerLoopRecoveryExtension(
     const settledRunSequence = runSequence;
     const schedulePostPersist = async (): Promise<void> => {
       if (activeGeneration !== settledGeneration || runSequence !== settledRunSequence) return;
+      if (
+        machineState.kind !== "detected" ||
+        machineState.detection.dedupeKey !== detection.dedupeKey
+      ) {
+        return;
+      }
       if (userCancelled || activeUiPromptCount > 0 || !getEffectiveConfig(ctx).enabled) {
         machineState = { kind: "idle" };
         return;
@@ -888,7 +1046,16 @@ export function registerLoopRecoveryExtension(
       clearPendingTimer();
       pendingTimer = setTimeout(() => {
         pendingTimer = undefined;
-        void executeRecoveryAttempt(ctx, waitingState);
+        executeRecoveryAttempt(ctx, waitingState).catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (
+            machineState.kind === "waiting" &&
+            machineState.attemptId === waitingState.attemptId
+          ) {
+            machineState = { kind: "idle" };
+          }
+          notify(ctx, `loop-recovery: recovery execution failed: ${message}`, "error");
+        });
       }, cfg.recovery.delayMs);
     };
 
@@ -948,6 +1115,7 @@ export function registerLoopRecoveryExtension(
         return;
       }
       case "enable": {
+        enabledExplicit = true;
         sessionOverrides = { ...sessionOverrides, enabled: true };
         persistState(ctx);
         setStatus(ctx, "loop-recovery: ready");
@@ -955,6 +1123,7 @@ export function registerLoopRecoveryExtension(
         return;
       }
       case "disable": {
+        enabledExplicit = true;
         sessionOverrides = { ...sessionOverrides, enabled: false };
         cancelPendingRecovery(ctx, "cancelled", false);
         persistState(ctx);
@@ -972,6 +1141,7 @@ export function registerLoopRecoveryExtension(
         budget = resetTaskRetryBudget(budget, nowMs());
         suspendedReason = null;
         hasUncertainSideEffects = false;
+        fallbackUnavailableInTask = false;
         userCancelled = false;
         machineState = { kind: "idle" };
         persistState(ctx);
@@ -980,6 +1150,15 @@ export function registerLoopRecoveryExtension(
         return;
       }
       case "retry": {
+        clearPendingTimer();
+        if (!ctx.isIdle() || inFlightToolCalls.size > 0) {
+          notify(
+            ctx,
+            "pi-loop-recovery: cannot retry while a turn or tool execution is still active.",
+            "warning",
+          );
+          return;
+        }
         if (hasUncertainSideEffects) {
           notify(
             ctx,
@@ -988,6 +1167,7 @@ export function registerLoopRecoveryExtension(
           );
           return;
         }
+        userCancelled = false;
         const retryAttemptId = createRecoveryAttemptId({
           sessionId: toSessionId(ctx.sessionManager.getSessionId()),
           attemptNumber: budget.consecutiveAttempts + 1,

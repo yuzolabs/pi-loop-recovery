@@ -4,7 +4,6 @@ const RATE_WINDOW_MS = 60_000;
 const TEST_COMMAND_PATTERN =
   /\b(vitest|jest|mocha|pytest|unittest|bun\s+test|bun\s+run\s+test|npm\s+test|cargo\s+test|go\s+test)\b/i;
 
-/** Mutable-free snapshot tracking previously observed reads, searches, and errors within a task. */
 export interface ProgressTrackerSnapshot {
   readSignatures: string[];
   searchSignatures: string[];
@@ -12,7 +11,6 @@ export interface ProgressTrackerSnapshot {
   lastTestOutputSignature: string | null;
 }
 
-/** Creates an empty progress tracker snapshot. */
 export function createEmptyProgressTracker(): ProgressTrackerSnapshot {
   return {
     readSignatures: [],
@@ -43,7 +41,6 @@ function hashShortText(text: string): string {
   return `${text.length}:${(hash >>> 0).toString(16)}`;
 }
 
-/** Classifies whether one finalized tool execution moved the task forward. */
 export function classifyToolProgress(input: {
   toolName: string;
   args: Record<string, unknown>;
@@ -56,10 +53,9 @@ export function classifyToolProgress(input: {
 
   if (isError) {
     const errSig = hashShortText(resultText.slice(0, 500));
-    const prevErr = snapshot.lastToolErrors[toolKey];
     const nextErrors = { ...snapshot.lastToolErrors, [toolKey]: errSig };
     return {
-      progress: prevErr === errSig ? "none" : "none",
+      progress: "none",
       nextSnapshot: { ...snapshot, lastToolErrors: nextErrors },
     };
   }
@@ -116,13 +112,11 @@ export function classifyToolProgress(input: {
   return { progress: "weak", nextSnapshot: snapshot };
 }
 
-/** Removes timestamps outside the 60-second sliding rate-limit window. */
 export function pruneWindowTimestamps(timestampsMs: readonly number[], nowMs: number): number[] {
   const cutoff = nowMs - RATE_WINDOW_MS;
   return timestampsMs.filter((ts) => ts > cutoff);
 }
 
-/** Records one recovery attempt across consecutive, task, and per-minute budgets. */
 export function recordBudgetAttempt(budget: RetryBudgetState, nowMs: number): RetryBudgetState {
   const activeWindow = pruneWindowTimestamps(budget.windowAttemptTimestampsMs, nowMs);
   return {
@@ -132,7 +126,6 @@ export function recordBudgetAttempt(budget: RetryBudgetState, nowMs: number): Re
   };
 }
 
-/** Resets consecutive retry attempts only after strong or candidate-complete progress. */
 export function applyProgressToBudget(
   budget: RetryBudgetState,
   progress: TurnProgressKind,
@@ -146,7 +139,6 @@ export function applyProgressToBudget(
   return budget;
 }
 
-/** Resets task-level and consecutive counters while keeping the 60-second rate window intact. */
 export function resetTaskRetryBudget(budget: RetryBudgetState, nowMs: number): RetryBudgetState {
   return {
     consecutiveAttempts: 0,
@@ -155,7 +147,6 @@ export function resetTaskRetryBudget(budget: RetryBudgetState, nowMs: number): R
   };
 }
 
-/** Checks whether any retry budget cap has been reached. */
 export function checkRetryBudgetLimit(input: {
   budget: RetryBudgetState;
   limits: {

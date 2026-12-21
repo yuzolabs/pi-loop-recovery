@@ -261,6 +261,179 @@ describe("Recovery Ladder and progress budgets", () => {
     expect(reset.windowAttemptTimestampsMs).toHaveLength(4);
   });
 
+  it("classifies bash verification commands, edit cycles, and extension tools by signature", () => {
+    let snapshot = createEmptyProgressTracker();
+
+    const readOnlyFirst = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cat src/a.ts" },
+      resultText: "file content",
+      isError: false,
+      snapshot,
+    });
+    expect(readOnlyFirst.progress).toBe("weak");
+    snapshot = readOnlyFirst.nextSnapshot;
+
+    const readOnlyRepeat = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cat src/a.ts" },
+      resultText: "file content",
+      isError: false,
+      snapshot,
+    });
+    expect(readOnlyRepeat.progress).toBe("none");
+    snapshot = readOnlyRepeat.nextSnapshot;
+
+    const typecheckFirst = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "bun run typecheck" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(typecheckFirst.progress).toBe("strong");
+    snapshot = typecheckFirst.nextSnapshot;
+
+    const typecheckRepeat = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "bun run typecheck" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(typecheckRepeat.progress).toBe("none");
+    snapshot = typecheckRepeat.nextSnapshot;
+
+    const editAfterTypecheck = classifyToolProgress({
+      toolName: "edit",
+      args: { path: "src/a.ts" },
+      resultText: "updated",
+      isError: false,
+      snapshot,
+    });
+    expect(editAfterTypecheck.progress).toBe("strong");
+    snapshot = editAfterTypecheck.nextSnapshot;
+
+    const typecheckAfterEdit = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "bun run typecheck" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(typecheckAfterEdit.progress).toBe("strong");
+    snapshot = typecheckAfterEdit.nextSnapshot;
+
+    const writeAfterTypecheck = classifyToolProgress({
+      toolName: "write",
+      args: { path: "src/b.ts", content: "export const b = 1;\n" },
+      resultText: "wrote",
+      isError: false,
+      snapshot,
+    });
+    expect(writeAfterTypecheck.progress).toBe("strong");
+    snapshot = writeAfterTypecheck.nextSnapshot;
+
+    const typecheckAfterWrite = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "bun run typecheck" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(typecheckAfterWrite.progress).toBe("strong");
+    snapshot = typecheckAfterWrite.nextSnapshot;
+
+    const ffgrepFirst = classifyToolProgress({
+      toolName: "ffgrep",
+      args: { pattern: "classifyToolProgress" },
+      resultText: "src/a.ts:1",
+      isError: false,
+      snapshot,
+    });
+    expect(ffgrepFirst.progress).toBe("weak");
+    snapshot = ffgrepFirst.nextSnapshot;
+
+    const ffgrepRepeat = classifyToolProgress({
+      toolName: "ffgrep",
+      args: { pattern: "classifyToolProgress" },
+      resultText: "src/a.ts:1",
+      isError: false,
+      snapshot,
+    });
+    expect(ffgrepRepeat.progress).toBe("none");
+    snapshot = ffgrepRepeat.nextSnapshot;
+
+    const todoFirst = classifyToolProgress({
+      toolName: "todo",
+      args: { action: "list" },
+      resultText: "1 item",
+      isError: false,
+      snapshot,
+    });
+    expect(todoFirst.progress).toBe("weak");
+    snapshot = todoFirst.nextSnapshot;
+
+    const todoRepeat = classifyToolProgress({
+      toolName: "todo",
+      args: { action: "list" },
+      resultText: "1 item",
+      isError: false,
+      snapshot,
+    });
+    expect(todoRepeat.progress).toBe("none");
+    snapshot = todoRepeat.nextSnapshot;
+
+    const subagentFirst = classifyToolProgress({
+      toolName: "subagent",
+      args: { task: "inspect" },
+      resultText: "done",
+      isError: false,
+      snapshot,
+    });
+    expect(subagentFirst.progress).toBe("strong");
+    snapshot = subagentFirst.nextSnapshot;
+
+    const subagentRepeat = classifyToolProgress({
+      toolName: "subagent",
+      args: { task: "inspect" },
+      resultText: "done",
+      isError: false,
+      snapshot,
+    });
+    expect(subagentRepeat.progress).toBe("none");
+    snapshot = subagentRepeat.nextSnapshot;
+
+    const askUser = classifyToolProgress({
+      toolName: "ask_user_question",
+      args: { question: "Proceed?" },
+      resultText: "Yes",
+      isError: false,
+      snapshot,
+    });
+    expect(askUser.progress).toBe("strong");
+    snapshot = askUser.nextSnapshot;
+
+    const mcpRead = classifyToolProgress({
+      toolName: "mcp__local_mcp__read",
+      args: { page: 1 },
+      resultText: "page text",
+      isError: false,
+      snapshot,
+    });
+    expect(mcpRead.progress).toBe("weak");
+    snapshot = mcpRead.nextSnapshot;
+
+    const mcpAct = classifyToolProgress({
+      toolName: "mcp__local_mcp__act",
+      args: { page: 1, kind: "click" },
+      resultText: "clicked",
+      isError: false,
+      snapshot,
+    });
+    expect(mcpAct.progress).toBe("strong");
+  });
+
   it("removes stale failed loop-recovery prompts so only the active strategy prompt stays on wire", async () => {
     let clockMs = 1_700_000_000_000;
     harness = await createPiSessionHarness({

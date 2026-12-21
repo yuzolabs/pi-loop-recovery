@@ -1006,6 +1006,7 @@ export function registerLoopRecoveryExtension(
 
     if (classified.progress === "strong") {
       currentTurnHasStrongProgress = true;
+      detector.resetConsecutiveLoopCount();
     }
   });
 
@@ -1135,7 +1136,11 @@ export function registerLoopRecoveryExtension(
       recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, prefix);
     }
 
-    if (!event.aborted && detection.classification !== "recoverable-tool-churn") {
+    if (
+      !event.aborted &&
+      detection.classification !== "recoverable-tool-churn" &&
+      detection.classification !== "recoverable-post-turn"
+    ) {
       machineState = { kind: "idle" };
       lastAbortedAssistantTimestamp = undefined;
       return;

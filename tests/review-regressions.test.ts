@@ -414,7 +414,7 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).not.toHaveBeenCalled();
   });
 
-  it("does not auto-resume or lock uncertain tools on clean post-turn loop completion", async () => {
+  it("auto-resumes on clean post-turn loop completion without locking uncertain tools", async () => {
     const rig = createRuntimeRig({
       configOverrides: {
         detection: { includePostTurnLoops: true },
@@ -434,14 +434,14 @@ describe("Security and correctness regression coverage", () => {
       isError: false,
     });
     await rig.emit("agent_settled", { aborted: false });
-    expect(rig.sendMessage).not.toHaveBeenCalled();
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
 
     rig.mockPi.events.emit(
       LOOP_RECOVERY_DETECTION_CHANNEL,
       makeDetection({ kind: "thinking_cycle", timestamp: "2026-12-21T13:01:00.000Z" }),
     );
     await rig.emit("agent_settled", { aborted: true });
-    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+    expect(rig.sendMessage).toHaveBeenCalledTimes(2);
   });
 
   it("keeps non-explicit persisted enabled state from shadowing disabled config", async () => {

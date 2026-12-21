@@ -29,7 +29,10 @@ const MAX_LINE_CYCLE_PERIOD = 24;
 const SHINGLE_MIN_OCCURRENCES = 5;
 const SHINGLE_MAX_NOVEL_BODY_RATIO = 0.2;
 const SHINGLE_MIN_CLONED_BODY_RATIO = 0.75;
-const ANCHOR_MIN_MAX_PAIR_JACCARD = 0.5;
+const SHINGLE_TAIL_WINDOW_LINES = 40;
+const SHINGLE_MAX_TAIL_UNIQUE_RATIO = 0.55;
+const ANCHOR_MIN_PAIR_JACCARD = 0.6;
+const ANCHOR_TAIL_BLOCK_COUNT = 2;
 const TOOL_EXACT_THREE_COPY_MAX_PERIOD = 256;
 const MIN_DUPLICATE_EDIT_HUNK_CHARS = 32;
 
@@ -278,6 +281,16 @@ function isShingleEpisodeLoop(
   );
 }
 
+function computeTailUniqueLineRatio(lines: readonly IndexedLine[]): number {
+  const window = lines.slice(-SHINGLE_TAIL_WINDOW_LINES);
+  if (window.length === 0) return 0;
+  const unique = new Set<string>();
+  for (const line of window) {
+    unique.add(line.hash);
+  }
+  return unique.size / window.length;
+}
+
 export function detectNormalizedLineLoop(
   text: string,
 ): { cleanPrefixLength: number; summary: string } | null {
@@ -366,7 +379,8 @@ export function detectNormalizedLineLoop(
     }
     if (
       existing.positions.length >= SHINGLE_MIN_OCCURRENCES &&
-      isShingleEpisodeLoop(lines, existing.positions)
+      isShingleEpisodeLoop(lines, existing.positions) &&
+      computeTailUniqueLineRatio(lines) <= SHINGLE_MAX_TAIL_UNIQUE_RATIO
     ) {
       return {
         cleanPrefixLength: existing.secondOffset,
@@ -416,61 +430,71 @@ function tokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+function addConceptBlock(blocks: ConceptBlock[], startOffset: number, rawBlock: string): void {
+  if (rawBlock.includes("```")) return;
+  const trimmed = rawBlock.trim();
+  if (trimmed.length < 48 || trimmed.startsWith("|")) return;
+
+  const firstNewline = trimmed.indexOf("\n");
+  const head =
+    firstNewline === -1
+      ? stripLeadingNumberDelimiter(trimmed)
+      : `${stripLeadingNumberDelimiter(trimmed.slice(0, firstNewline))}\n${trimmed.slice(firstNewline + 1)}`;
+  const normalized = collapseAsciiWhitespace(head).toLowerCase();
+  if (normalized.length < 42) return;
+
+  blocks.push({
+    startOffset,
+    normalized,
+    tokens: extractTokens(normalized),
+  });
+}
+
 function splitParagraphBlocks(text: string): ConceptBlock[] {
   const blocks: ConceptBlock[] = [];
-  let cursor = 0;
   const len = text.length;
+  let fenceOpen = false;
+  let blockStart = 0;
+  let blockLines: string[] = [];
 
-  while (cursor < len) {
-    const blockStart = cursor;
-    let sepIndex = -1;
-    let sepLen = 0;
+  const flushBlock = (endOffset: number) => {
+    if (blockLines.length > 0) {
+      addConceptBlock(blocks, blockStart, blockLines.join("\n"));
+      blockLines = [];
+    }
+    blockStart = endOffset;
+  };
 
-    for (let i = cursor; i < len; i += 1) {
-      if (text[i] === "\n") {
-        let j = i + 1;
-        while (j < len && (text[j] === " " || text[j] === "\t")) j += 1;
-        if (j < len && text[j] === "\r") j += 1;
-        if (j < len && text[j] === "\n") {
-          sepIndex = i;
-          sepLen = j - i + 1;
-          while (sepIndex + sepLen < len) {
-            let k = sepIndex + sepLen;
-            while (k < len && (text[k] === " " || text[k] === "\t")) k += 1;
-            if (k < len && text[k] === "\r") k += 1;
-            if (k < len && text[k] === "\n") {
-              sepLen = k - sepIndex + 1;
-            } else {
-              break;
-            }
-          }
-          break;
-        }
+  let cursor = 0;
+  while (cursor <= len) {
+    const newlineIndex = text.indexOf("\n", cursor);
+    const lineEnd = newlineIndex === -1 ? len : newlineIndex;
+    const line = text.slice(cursor, lineEnd);
+    const trimmedLine = line.trim();
+    const isFenceLine = trimmedLine.startsWith("```");
+
+    if (isFenceLine) {
+      if (!fenceOpen) {
+        flushBlock(cursor);
+        fenceOpen = true;
+      } else {
+        fenceOpen = false;
+        blockStart = newlineIndex === -1 ? len : lineEnd + 1;
       }
+    } else if (fenceOpen) {
+      // Skip lines inside a fenced code block so blank lines do not create paragraphs.
+    } else if (trimmedLine.length === 0) {
+      flushBlock(cursor);
+      blockStart = newlineIndex === -1 ? len : lineEnd + 1;
+    } else {
+      if (blockLines.length === 0) blockStart = cursor;
+      blockLines.push(line);
     }
 
-    const blockEnd = sepIndex === -1 ? len : sepIndex;
-    const rawBlock = text.slice(blockStart, blockEnd);
-    cursor = sepIndex === -1 ? len : sepIndex + sepLen;
-
-    if (rawBlock.includes("```")) continue;
-    const trimmed = rawBlock.trim();
-    if (trimmed.length < 48 || trimmed.startsWith("|")) continue;
-
-    const firstNewline = trimmed.indexOf("\n");
-    const head =
-      firstNewline === -1
-        ? stripLeadingNumberDelimiter(trimmed)
-        : `${stripLeadingNumberDelimiter(trimmed.slice(0, firstNewline))}\n${trimmed.slice(firstNewline + 1)}`;
-    const normalized = collapseAsciiWhitespace(head).toLowerCase();
-    if (normalized.length < 42) continue;
-
-    blocks.push({
-      startOffset: blockStart,
-      normalized,
-      tokens: extractTokens(normalized),
-    });
+    if (newlineIndex === -1) break;
+    cursor = lineEnd + 1;
   }
+  flushBlock(len);
 
   return blocks;
 }
@@ -482,7 +506,10 @@ export function detectConceptBlockCycle(
   if (blocks.length < 3) return null;
 
   const anchorGroups = new Map<string, { blocks: ConceptBlock[]; secondOffset: number }>();
-  for (const block of blocks) {
+  const tailStartIndex = Math.max(0, blocks.length - ANCHOR_TAIL_BLOCK_COUNT);
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block === undefined) continue;
     const anchor = block.normalized.slice(0, 42);
     const prev = anchorGroups.get(anchor);
     if (prev === undefined) {
@@ -498,12 +525,12 @@ export function detectConceptBlockCycle(
       const b1 = prev.blocks.at(-2);
       const b2 = prev.blocks.at(-1);
       if (b0 !== undefined && b1 !== undefined && b2 !== undefined) {
-        const maxPairSim = Math.max(
+        const minPairSim = Math.min(
           tokenJaccard(b0.tokens, b1.tokens),
           tokenJaccard(b1.tokens, b2.tokens),
           tokenJaccard(b0.tokens, b2.tokens),
         );
-        if (maxPairSim >= ANCHOR_MIN_MAX_PAIR_JACCARD) {
+        if (minPairSim >= ANCHOR_MIN_PAIR_JACCARD && index >= tailStartIndex) {
           return { cleanPrefixLength: prev.secondOffset, summary: "paragraph-anchor-cycle" };
         }
       }

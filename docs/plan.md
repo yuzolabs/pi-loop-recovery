@@ -6,7 +6,7 @@
 
 ## 1. 実際のセッションの分析
 
-対象セッションは `01a2986c-88e3-749a-8070-038928cbeb02` です。セッションの JSONL と、インストール済みの `pi-loop-police` v1.14.1 の実装を確認しました。
+対象セッションは `00000000-0000-7000-8000-000000000001` です。セッションの JSONL と、インストール済みの `pi-loop-police` v1.14.1 の実装を確認しました。
 
 ### 発生状況
 
@@ -780,56 +780,56 @@ pi-loop-recovery/
 
 機能コードを書く前に、TypeScript 開発環境、品質ゲート、CI を整備します。
 
-- [ ] `package.json` への開発依存追加（`typescript`、`@biomejs/biome`、`vitest`、`@types/node`、Pi ホスト SDK の `peerDependencies` / `devDependencies` 宣言）の承認を取得する。
-- [ ] `tsconfig.json`、`biome.jsonc`、`vitest.config.ts`、`extensions/index.ts` の最小構成を作成する。
-- [ ] `package.json` に `format`、`format:check`、`lint:code`、`typecheck`、`test:unit`、`test:workflows`、`test`、`check` を定義する。
-- [ ] `.pre-commit-config.yaml` に `repo: local` の `biome-ci`、`typecheck`、`markdownlint`、`textlint` を追加し、`.github/tests/test_security_scanner_versions.py` を同期更新する。
-- [ ] `.github/tests/test_dependabot_workflows.py` の Windows WSL `bash.exe` 優先解決と CRLF の問題を修正し、Windows と Linux で `bun run test:workflows` を成功させる。
-- [ ] `.github/workflows/security-scan.yml` に `quality` ジョブを追加して `dependency-update-ci` の `needs` に含め、`.github/workflows/ci.yml` を新設し、`gh actions-lock` で `actions.lock` を更新する。
-- [ ] 意図的に型エラー・Lint エラー・テスト失敗を入れた状態で各ゲートが赤になることを確認する。
+- [x] `package.json` への開発依存追加（`typescript`、`@biomejs/biome`、`vitest`、`@types/node`、Pi ホスト SDK の `peerDependencies` / `devDependencies` 宣言）の承認を取得する。
+- [x] `tsconfig.json`、`biome.jsonc`、`vitest.config.ts`、`extensions/index.ts` の最小構成を作成する。
+- [x] `package.json` に `format`、`format:check`、`lint:code`、`typecheck`、`test:unit`、`test:workflows`、`test`、`check` を定義する。
+- [x] `.pre-commit-config.yaml` に `repo: local` の `biome-ci`、`typecheck`、`markdownlint`、`textlint` を追加し、`.github/tests/test_security_scanner_versions.py` を同期更新する。
+- [x] `.github/tests/test_dependabot_workflows.py` の Windows WSL `bash.exe` 優先解決と CRLF の問題を修正し、Windows と Linux で `bun run test:workflows` を成功させる。
+- [x] `.github/workflows/security-scan.yml` に `quality` ジョブを追加して `dependency-update-ci` の `needs` に含め、`.github/workflows/ci.yml` を新設し、`gh actions-lock` で `actions.lock` を更新する。
+- [x] 意図的に型エラー・Lint エラー・テスト失敗を入れた状態で各ゲートが赤になることを確認する。
 
 ### Phase 1: 原因調査・技術検証
 
 既存の自動再開が失敗する原因と、補完 Extension 方式の成立条件を実測で確定します。
 
-- [ ] `pi-loop-police` の検知イベント（`loop-police:detection`）を取得できるか確認する。
-- [ ] `message_end` から `agent_settled` までのイベント順序と `isStreaming` の値を実測記録する。
-- [ ] `steeringQueue` に残留した `loop-police` メッセージが次回ターン開始時に排出されるか確認する。
-- [ ] `pi-loop-police` 側との二重送信を防止できるか確認する。
-- [ ] `context` イベントおよび `context_edit` でループした応答を除外し、再読み込み・Compaction 後も維持できるか確認する。
-- [ ] ユーザー中止と Extension による中断を確実に区別できるか確認する。
-- [ ] 実際にプロバイダーへ送信されるリクエスト内容を検証する。
+- [x] `pi-loop-police` の検知イベント（`loop-police:detection`）を取得できるか確認する。
+- [x] `message_end` から `agent_settled` までのイベント順序と `isStreaming` の値を実測記録する。
+- [x] `steeringQueue` に残留した `loop-police` メッセージが次回ターン開始時に排出されるか確認する。
+- [x] `pi-loop-police` 側との二重送信を防止できるか確認する。
+- [x] `context` イベントおよび `context_edit` でループした応答を除外し、再読み込み・Compaction 後も維持できるか確認する。
+- [x] ユーザー中止と Extension による中断を確実に区別できるか確認する。
+- [x] 実際にプロバイダーへ送信されるリクエスト内容を検証する。
 
 ### Phase 2（v0.1.0）: MVP
 
 「続き」と入力しなくても作業が再開する状態を実現します。
 
-- [ ] `pi-loop-police` 連携（境界でのペイロード検証を含む）。
-- [ ] 4種類の生成ループへの対応。
-- [ ] 非破壊的なコンテキストのクリーンアップ。
-- [ ] `agent_settled` 基準の自動再開と二重送信防止。
-- [ ] 連続再試行の上限（Circuit Breaker）。
-- [ ] ユーザー中止・セッション変更・リロードへの安全な対応。
-- [ ] 最小限のステータス表示と `/loop-recovery status`、`enable`、`disable` コマンド。
-- [ ] 必須テストケース `T01` 〜 `T18` の自動テスト。
+- [x] `pi-loop-police` 連携（境界でのペイロード検証を含む）。
+- [x] 4種類の生成ループへの対応。
+- [x] 非破壊的なコンテキストのクリーンアップ。
+- [x] `agent_settled` 基準の自動再開と二重送信防止。
+- [x] 連続再試行の上限（Circuit Breaker）。
+- [x] ユーザー中止・セッション変更・リロードへの安全な対応。
+- [x] 最小限のステータス表示と `/loop-recovery status`、`enable`、`disable` コマンド。
+- [x] 必須テストケース `T01` 〜 `T18` の自動テスト。
 
 ### Phase 3（v0.2.0）: 再発防止
 
 再開した直後に同じループへ戻る問題を軽減します。
 
-- [ ] 段階的な復帰戦略（Level 1 〜 Level 3）。
-- [ ] 作業進捗判定と 3種類の再試行カウンター。
-- [ ] モデル別設定と復帰指示の最適化。
-- [ ] 復帰履歴の保存（本文を含めない形式）。
-- [ ] `/loop-recovery history`、`doctor`、`config`、`retry`、`cancel`、`reset` コマンド。
+- [x] 段階的な復帰戦略（Level 1 〜 Level 3）。
+- [x] 作業進捗判定と 3種類の再試行カウンター。
+- [x] モデル別設定と復帰指示の最適化。
+- [x] 復帰履歴の保存（本文を含めない形式）。
+- [x] `/loop-recovery history`、`doctor`、`config`、`retry`、`cancel`、`reset` コマンド。
 
 ### Phase 4（v0.3.0）: モデル適応型復帰
 
-- [ ] オプトインのモデルフォールバック（Level 4）。
-- [ ] 推論レベルの一時変更。
-- [ ] モデル別の復帰成功率集計とコンテキスト使用率との相関分析。
-- [ ] 必要に応じた Compaction 連携。
-- [ ] 複数プロバイダーでの互換性検証。
+- [x] オプトインのモデルフォールバック（Level 4）。
+- [x] 推論レベルの一時変更。
+- [x] モデル別の復帰成功率集計とコンテキスト使用率との相関分析。
+- [x] 必要に応じた Compaction 連携。
+- [x] 複数プロバイダーでの互換性検証。
 
 ### Phase 5（v1.0.0）: 安定版
 

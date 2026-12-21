@@ -1,0 +1,29 @@
+{
+  "description": "Anonymized 12-loop reproduction sequence mirroring the analyzed DeepSeek session (10 semantic, 1 thinking, 1 semantic output).",
+  "model": "deepseek-v4p1-flash-1214-ultrafast",
+  "steps": [
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-a.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-b.ts" },
+    { "kind": "thinking-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-c.ts" },
+    { "kind": "semantic-output-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-d.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "semantic-loop", "expectedStrategy": "action-resume" },
+    { "kind": "semantic-loop", "expectedStrategy": "strategy-reset" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-e.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-f.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-g.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-h.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-i.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "tool-call", "toolName": "edit", "path": "src/module-j.ts" },
+    { "kind": "semantic-loop", "expectedStrategy": "clean-resume" },
+    { "kind": "text", "text": "All anonymized tasks finished." }
+  ]
+}

@@ -9,9 +9,9 @@ import yaml
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIRECTORY = REPOSITORY_ROOT / ".github/workflows"
-ACTIONS_LOCK = yaml.safe_load((WORKFLOW_DIRECTORY / "actions.lock").read_text())
+ACTIONS_LOCK = yaml.safe_load((WORKFLOW_DIRECTORY / "actions.lock").read_text(encoding="utf-8"))
 WORKFLOWS = {
-    f".github/workflows/{path.name}": yaml.safe_load(path.read_text())
+    f".github/workflows/{path.name}": yaml.safe_load(path.read_text(encoding="utf-8"))
     for path in sorted(WORKFLOW_DIRECTORY.iterdir())
     if path.suffix in {".yml", ".yaml"}
 }

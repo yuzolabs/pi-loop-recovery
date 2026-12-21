@@ -1,51 +1,108 @@
-# my-repository-template
+# pi-loop-recovery
 
-AI コーディングエージェント（Pi）での開発を前提にしたリポジトリテンプレートです。セキュリティスキャン、Dependabot による依存更新、Markdown の lint を備えています。
+Pi Coding Agent 向けの自動ループ復帰拡張機能（Pi Package）です。既存の `pi-loop-police` が検知して中断した推論ループ・出力ループに対して、コンテキストを非破壊に修復し、Pi が完全停止した `agent_settled` のタイミングで自動再開します。
+
+## 特徴と役割分担
+
+`pi-loop-police` はループの検知・中断・切り詰めを担当し、`pi-loop-recovery` はコンテキスト修復と段階的な自動復帰を担当します。
+
+- セッション JSONL を直接書き換えません。`context` フックでループした応答や古い警告・古い復帰指示だけを API 送信内容から除外します。
+- `message_end` 中に積まれて破棄される `steeringQueue` の競合を避け、`agent_settled` で自動再開します。
+- 完了済みのツール呼び出し結果と正常な応答を維持します。
+- ツール実行中にループ検知が発火した場合や、実行中の中断で結果が不確定になった場合は自動再開せず停止します。
+- ユーザーによる明示的な中止、API エラー、他の拡張機能による先行再開、新しいユーザー入力、セッション切り替えを検知して復帰を取り消します。
+- 連続失敗時は `clean-resume`、`action-resume`、`strategy-reset` の順に戦略を切り替え、上限到達で停止します。
+- モデルフォールバック（`once`、`until-progress`、`until-complete`、`permanent`）と推論レベルの一時引き下げは既定で無効のオプトイン設定です。
 
 ## 前提条件
 
 開発には以下のツールが必要です。
 
 - Git
+- Node.js `>=22.19.0`
 - Bun
 - uv
-- Pi
+- Pi Coding Agent
 
 Pi はホスト上で直接動作します。隔離用のコンテナは提供していません。外部への通信やファイル操作の制限は、Pi 側の権限設定で行います。
 
-## テンプレートの使い始め方
+## セットアップと読み込み
 
-1. GitHub のリポジトリ画面で「Use this template」から「Create a new repository」を選択し、新しいリポジトリ（例: `my-app`）を作成します。
-2. 作成したリポジトリをクローンします。
+依存関係のインストールとフックの実行には次のコマンドを使います。
 
-   ```bash
-   git clone https://github.com/your-org/my-app.git
-   cd my-app
-   ```
+```bash
+bun install --frozen-lockfile
+uv sync --locked
+```
 
-3. クローンしたディレクトリで初期設定コマンドを実行し、`my-repository-template` をリポジトリ名に置換して依存関係をインストールします。
+Pi でローカルの拡張機能を直接読み込んで試す場合は、`-e` オプションを指定します。
 
-   ```bash
-   REPO_NAME=$(basename "$(git rev-parse --show-toplevel)")
-   sed -i "s/my-repository-template/$REPO_NAME/g" package.json pyproject.toml bun.lock uv.lock
-   bun install --frozen-lockfile
-   uv sync --locked
-   uv run prek install
-   ```
+```bash
+pi -e ./extensions/index.ts
+```
 
-   macOS 標準の BSD sed を使う場合は、`sed -i ''` と指定してください。`prek` は uv の dev グループに含まれるため、`uv run prek install` で実行します。
+## コマンド
+
+Pi 上で `/loop-recovery` コマンドを利用できます。
+
+- `/loop-recovery` は現在の有効状態と利用可能なサブコマンドを表示します。
+- `/loop-recovery status` は再試行予算、ループ種別ごとの件数、復帰統計を表示します。
+- `/loop-recovery enable` と `/loop-recovery disable` は現在のセッションで自動復帰を切り替えます。
+- `/loop-recovery retry` は停止中のタスクを手動で再開します。
+- `/loop-recovery cancel` は待機中の自動復帰を取り消します。
+- `/loop-recovery reset` は再試行カウンターと不確定ツール停止状態を初期化します。
+- `/loop-recovery history` は本文や思考テキストを含まない直近の復帰履歴を表示します。
+- `/loop-recovery config` はマージ済みの有効設定と警告を表示します。
+- `/loop-recovery doctor` はセッション状態、`loop-police:detection` の観測状況、設定パスと警告を診断します。
+
+## 設定
+
+設定ファイルはグローバルの `~/.pi/agent/loop-recovery.json` と、信頼済みプロジェクトの `.pi/loop-recovery.json` から読み込みます。優先順位は、セッション内の変更、信頼済みプロジェクト設定、モデル別設定、グローバル設定、既定値の順です。
+
+```json
+{
+  "enabled": true,
+  "recovery": {
+    "maxConsecutiveAttempts": 3,
+    "maxAttemptsPerTask": 20,
+    "maxAttemptsPerMinute": 4,
+    "delayMs": 500,
+    "strategies": ["clean-resume", "action-resume", "strategy-reset"],
+    "adjustThinkingLevel": false,
+    "compactOnHighContextPercent": null
+  },
+  "fallback": {
+    "enabled": false,
+    "mode": "until-progress",
+    "provider": null,
+    "modelId": null
+  },
+  "models": {
+    "*deepseek-v4p1-flash*": {
+      "recovery": {
+        "maxConsecutiveAttempts": 4,
+        "maxAttemptsPerTask": 30
+      }
+    }
+  }
+}
+```
+
+プロジェクト設定からの `fallback` 上書きはセキュリティ境界として拒否し、`/loop-recovery config` と `/loop-recovery doctor` に警告を表示します。
 
 ## 検証
 
 変更後は次のコマンドで品質と動作を確認できます。
 
-- `bun run check` は `lint:md`、`lint:docs`、`test` を順に実行します。
-  - `lint:md` は markdownlint-cli2 で Markdown 全体を検査します。
-  - `lint:docs` は textlint で `README.md`、`AGENTS.md`、`docs` 配下の日本語文書を検査します。
-  - `test` は `.github/tests` の Python テストを実行します。
-- `uv run prek run --all-files` は Git フック（gitleaks、Semgrep、zizmor など）を全ファイルに対して実行します。
+- `bun run check` は `lint:code`、`typecheck`、`lint:md`、`lint:docs`、`test` を順に実行します。
+- `lint:code` は Biome で TypeScript、JavaScript、JSON 設定を検査します。
+- `typecheck` は `tsc --noEmit` で strict に型を検査します。
+- `lint:md` は markdownlint-cli2 で Markdown 全体を検査します。
+- `lint:docs` は textlint で `README.md`、`AGENTS.md`、`docs` 配下の日本語文書を検査します。
+- `test` は Vitest（`test:unit`）、`jiti` ロード確認（`test:smoke`）、Python のワークフローテスト（`test:workflows`）を順に実行します。
+- `uv run prek run --all-files` は Git フック（gitleaks、Semgrep、zizmor、Biome、TypeScript、markdownlint、textlint）を全ファイルに対して実行します。
 
-AI エージェント向けの作業手順と完了の条件は [AGENTS.md](AGENTS.md) にあります。
+AI エージェント向けの作業手順と完了条件は [AGENTS.md](AGENTS.md)、設計の詳細は [開発計画書](docs/plan.md) と [Phase 1 調査結果](docs/phase1-findings.md) を参照してください。
 
 ## git worktree での並列作業
 
@@ -72,7 +129,7 @@ worktree-path = "{{ repo_path }}/../{{ repo }}.worktrees/{{ branch | sanitize }}
 
 `agent-browser` は [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) のコミット `4720bc3dd73f2c8f7c84f415adfa560330b924c4`（2026-11-13、Apache-2.0）から `skills/agent-browser/SKILL.md` と `LICENSE` を変更せずに取り込んだものです。
 `skill-creator` は [anthropics/skills](https://github.com/anthropics/skills) のコミット `1ed29a03dc852d30fa6ef2ca53a67dc2c2c2c563`（2026-02-06、Apache-2.0、`LICENSE.txt` 同梱）から `skills/skill-creator/` を変更せずに取り込んだものです。
-上流の最新版は評価用スクリプトが Claude Code（`.claude/commands` と `claude -p`）を前提にしているため、Pi を前提とするこのテンプレートではこの版に固定しています。
+上流の最新版は評価用スクリプトが Claude Code（`.claude/commands` と `claude -p`）を前提にしているため、Pi を前提とするこのリポジトリではこの版に固定しています。
 上流から取り込んだ 2 つのスキルは本文を編集しません。同期するときは上流の対象コミットからファイルを取得して上書きし、この README の取り込み元コミットを更新します。
 
 ## ブラウザ操作（agent-browser）

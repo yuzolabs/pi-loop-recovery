@@ -1,0 +1,610 @@
+import { rmSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { afterEach, describe, expect, it } from "vitest";
+import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import {
+  LOOP_RECOVERY_MESSAGE_TYPE,
+  registerLoopRecoveryExtension,
+} from "../src/loop-recovery-runtime.ts";
+import {
+  createIsolatedTempDir,
+  createPiSessionHarness,
+  type PiSessionHarness,
+} from "./helpers/pi-session-harness.ts";
+
+let harness: PiSessionHarness | undefined;
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  harness?.dispose();
+  harness = undefined;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createMockTool(
+  name: "edit" | "read",
+  executeFn: ToolDefinition["execute"],
+): ToolDefinition {
+  return {
+    name,
+    label: name,
+    description: `Mock ${name} tool for integration testing`,
+    parameters: Type.Object({
+      path: Type.String(),
+      offset: Type.Optional(Type.Number()),
+      limit: Type.Optional(Type.Number()),
+    }),
+    execute: executeFn,
+  };
+}
+
+describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
+  it("T01: recovers automatically from Thinking Loop and strips tainted thinking", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "Recovered T01." },
+    });
+
+    await harness.session.prompt("Run T01");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).not.toContain("THINKING LOOP");
+    expect(secondWire).not.toContain("loop-police");
+    expect(secondWire).toContain("Continue the unfinished task from the last completed action.");
+  });
+
+  it("T02: recovers automatically from Semantic Loop", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "semantic-loop" } : { kind: "text", text: "Recovered T02." },
+    });
+
+    await harness.session.prompt("Run T02");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).not.toContain("SEMANTIC LOOP");
+    expect(secondWire).toContain("Continue the unfinished task from the last completed action.");
+  });
+
+  it("T03: preserves clean text prefix and removes repeated suffix on Output Loop", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1
+          ? { kind: "output-loop", cleanPrefix: "Step 1 verified cleanly.\n" }
+          : { kind: "text", text: "Recovered T03." },
+    });
+
+    await harness.session.prompt("Run T03");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).toContain("Step 1 verified cleanly.");
+    expect(secondWire).not.toContain("OUTPUT LOOP");
+  });
+
+  it("T04: preserves clean prefix and removes repeated paragraphs on Semantic Output Loop", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1
+          ? { kind: "semantic-output-loop", cleanPrefix: "Analysis phase finished.\n" }
+          : { kind: "text", text: "Recovered T04." },
+    });
+
+    await harness.session.prompt("Run T04");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).toContain("Analysis phase finished.");
+    expect(secondWire).not.toContain("SEMANTIC OUTPUT LOOP");
+  });
+
+  it("T05: does not auto-resume after user abort", async () => {
+    let startedResolve: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: () => ({
+        kind: "wait-for-abort",
+        thinking: "Working normally.",
+        onStarted: () => startedResolve?.(),
+      }),
+    });
+
+    const promptPromise = harness.session.prompt("Run T05");
+    await started;
+    await harness.session.abort();
+    await promptPromise;
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(1);
+  });
+
+  it("T06: skips auto-resume when another extension already resumed during settlement", async () => {
+    let sawDetection = false;
+    const competingExtension = (pi: ExtensionAPI) => {
+      pi.events.on(LOOP_POLICE_DETECTION_CHANNEL, () => {
+        sawDetection = true;
+      });
+      pi.on("agent_settled", (event) => {
+        if (sawDetection && event.aborted) {
+          sawDetection = false;
+          pi.sendMessage(
+            {
+              customType: "other-recovery",
+              content: "Resumed by other extension.",
+              display: false,
+            },
+            { triggerTurn: true },
+          );
+        }
+      });
+    };
+
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        competingExtension,
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 60 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "Other won." },
+    });
+
+    await harness.session.prompt("Run T06");
+    await harness.waitForSettledIdle(160);
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const customMessages = harness.session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "custom_message");
+    const recoveryMsgs = customMessages.filter(
+      (entry) => entry.customType === LOOP_RECOVERY_MESSAGE_TYPE,
+    );
+    expect(recoveryMsgs).toHaveLength(0);
+  });
+
+  it("T07: deduplicates repeated identical detection payloads into at most one resume", async () => {
+    let extPi: ExtensionAPI | undefined;
+    harness = await createPiSessionHarness({
+      loadLoopPolice: false,
+      extensionFactories: [
+        (pi) => {
+          extPi = pi;
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } });
+        },
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "wait-for-abort" } : { kind: "text", text: "Once only." },
+    });
+
+    const dupPayload = {
+      event: "semantic_loop",
+      timestamp: "2026-12-21T12:00:00.000Z",
+      model: { id: "deepseek-v4p1-flash-1214-ultrafast", name: "Mock", provider: "mock-fw" },
+      sessionId: harness.session.sessionManager.getSessionId(),
+      sessionFile: null,
+      cwd: harness.cwd,
+      turnIndex: 0,
+      consecutiveLoops: 1,
+      details: { stream: "thinking", kind: "semantic" },
+    };
+
+    const promptPromise = harness.session.prompt("Run T07");
+    await new Promise((r) => setTimeout(r, 20));
+    extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, dupPayload);
+    extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, dupPayload);
+    await harness.session.abort();
+    await promptPromise;
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+  });
+
+  it("T08: trips Circuit Breaker after 3 consecutive failed recoveries", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: { recovery: { delayMs: 0, maxConsecutiveAttempts: 3 } },
+          }),
+      ],
+      scriptedTurns: () => ({ kind: "semantic-loop" }),
+    });
+
+    await harness.session.prompt("Run T08");
+    await harness.waitForSettledIdle(200);
+
+    expect(harness.providerRequests).toHaveLength(4);
+    const stateEntries = harness.session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "custom" && entry.customType === "loop-recovery:state");
+    const lastState = stateEntries[stateEntries.length - 1];
+    expect(
+      lastState?.type === "custom"
+        ? (lastState.data as { suspendedReason: string | null }).suspendedReason
+        : null,
+    ).toContain("maxConsecutiveAttempts");
+  });
+
+  it("T09: cancels pending auto-resume when new user input arrives during wait window", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 120 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "User steered." },
+    });
+
+    await harness.session.prompt("Run T09");
+    await new Promise((r) => setTimeout(r, 30));
+    await harness.session.prompt("New user instruction");
+    await harness.waitForSettledIdle(220);
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const recoveryMsgs = harness.session.sessionManager
+      .getBranch()
+      .filter(
+        (entry) =>
+          entry.type === "custom_message" && entry.customType === LOOP_RECOVERY_MESSAGE_TYPE,
+      );
+    expect(recoveryMsgs).toHaveLength(0);
+  });
+
+  it("T10: cancels pending auto-resume when session is replaced before timer fires", async () => {
+    const sm = SessionManager.inMemory();
+    harness = await createPiSessionHarness({
+      sessionManager: sm,
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 120 } } }),
+      ],
+      scriptedTurns: () => ({ kind: "thinking-loop" }),
+    });
+
+    await harness.session.prompt("Run T10");
+    await harness.session.extensionRunner.emit({
+      type: "session_before_switch",
+      reason: "new",
+    });
+    await harness.waitForSettledIdle(200);
+
+    expect(harness.providerRequests).toHaveLength(1);
+  });
+
+  it("T11: preserves completed file edit tool result across loop recovery", async () => {
+    const editTool = createMockTool("edit", async () => ({
+      content: [{ type: "text", text: "Successfully edited src/app.ts" }],
+      details: undefined,
+    }));
+
+    harness = await createPiSessionHarness({
+      customTools: [editTool],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 1) {
+          return {
+            kind: "tool-call",
+            toolName: "edit",
+            args: { path: "src/app.ts" },
+            toolCallId: "edit-1",
+          };
+        }
+        if (callNumber === 2) {
+          return { kind: "semantic-loop" };
+        }
+        return { kind: "text", text: "Finished after preserving edit." };
+      },
+    });
+
+    await harness.session.prompt("Edit and finish");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(3);
+    const thirdWire = JSON.stringify(harness.providerRequests[2]?.messages ?? []);
+    expect(thirdWire).toContain("Successfully edited src/app.ts");
+    expect(thirdWire).not.toContain("SEMANTIC LOOP");
+  });
+
+  it("T12: does not reset consecutive retry budget on repeated identical file reads", async () => {
+    const readTool = createMockTool("read", async () => ({
+      content: [{ type: "text", text: "file content v1" }],
+      details: undefined,
+    }));
+
+    harness = await createPiSessionHarness({
+      customTools: [readTool],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: { recovery: { delayMs: 0, maxConsecutiveAttempts: 2 } },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 1) {
+          return {
+            kind: "tool-call",
+            toolName: "read",
+            args: { path: "src/a.ts", offset: 1, limit: 50 },
+            toolCallId: "r1",
+          };
+        }
+        if (callNumber === 2) return { kind: "semantic-loop" };
+        if (callNumber === 3) {
+          return {
+            kind: "tool-call",
+            toolName: "read",
+            args: { path: "src/a.ts", offset: 1, limit: 50 },
+            toolCallId: "r2",
+          };
+        }
+        return { kind: "semantic-loop" };
+      },
+    });
+
+    await harness.session.prompt("Keep reading same range");
+    await harness.waitForSettledIdle(150);
+
+    const historyEntries = harness.session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "custom" && entry.customType === "loop-recovery:history");
+    const outcomes = historyEntries.map((entry) =>
+      entry.type === "custom" ? (entry.data as { outcome: string }).outcome : "",
+    );
+    expect(outcomes).toContain("suspended");
+  });
+
+  it("T13: suspends without auto-resuming when an active tool call was interrupted with uncertain outcome", async () => {
+    let toolStartedResolve: (() => void) | undefined;
+    const toolStarted = new Promise<void>((resolve) => {
+      toolStartedResolve = resolve;
+    });
+    let extPi: ExtensionAPI | undefined;
+    const slowTool = createMockTool("edit", async (_id, _params, signal) => {
+      toolStartedResolve?.();
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { content: [{ type: "text", text: "interrupted" }], details: undefined };
+    });
+
+    harness = await createPiSessionHarness({
+      loadLoopPolice: false,
+      customTools: [slowTool],
+      extensionFactories: [
+        (pi) => {
+          extPi = pi;
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } });
+          pi.on("tool_execution_start", () => {
+            extPi?.events.emit(LOOP_POLICE_DETECTION_CHANNEL, {
+              event: "semantic_loop",
+              timestamp: "2026-12-21T12:10:00.000Z",
+              model: {
+                id: "deepseek-v4p1-flash-1214-ultrafast",
+                name: "Mock",
+                provider: "mock-fw",
+              },
+              sessionId: harness?.session.sessionManager.getSessionId() ?? "s",
+              sessionFile: null,
+              cwd: harness?.cwd ?? "",
+              turnIndex: 0,
+              consecutiveLoops: 1,
+              details: {},
+            });
+          });
+        },
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1
+          ? {
+              kind: "tool-call",
+              toolName: "edit",
+              args: { path: "src/danger.ts" },
+              toolCallId: "danger-1",
+            }
+          : { kind: "text", text: "SHOULD NOT RESUME" },
+    });
+
+    const promptPromise = harness.session.prompt("Run mutating tool");
+    await toolStarted;
+    await harness.session.abort();
+    await promptPromise;
+    await harness.waitForSettledIdle(120);
+
+    expect(harness.providerRequests).toHaveLength(1);
+    const historyEntries = harness.session.sessionManager
+      .getEntries()
+      .filter((entry) => entry.type === "custom" && entry.customType === "loop-recovery:history");
+    const outcomes = historyEntries.map((entry) =>
+      entry.type === "custom" ? (entry.data as { outcome: string }).outcome : "",
+    );
+    expect(outcomes).toContain("skipped-uncertain-tool");
+  });
+
+  it("T14: leaves context untouched and makes zero extra LLM calls on normal tasks", async () => {
+    let contextHookElapsedMs = 0;
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) => {
+          const origOn = pi.on.bind(pi);
+          registerLoopRecoveryExtension({
+            ...pi,
+            on: ((event: string, handler: (...args: unknown[]) => unknown) => {
+              if (event === "context") {
+                return origOn("context", async (ev, ctx) => {
+                  const start = performance.now();
+                  const result = await handler(ev, ctx);
+                  contextHookElapsedMs += performance.now() - start;
+                  return result as undefined;
+                });
+              }
+              return origOn(event as "agent_start", handler as never);
+            }) as ExtensionAPI["on"],
+          });
+        },
+      ],
+      scriptedTurns: () => ({ kind: "text", text: "Completely normal reply." }),
+    });
+
+    await harness.session.prompt("Simple task");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(1);
+    expect(contextHookElapsedMs).toBeLessThan(20);
+  });
+
+  it("T15: does not trigger loop recovery on API error stops", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: () => ({ kind: "error", errorMessage: "401 unauthorized api key" }),
+    });
+
+    await harness.session.prompt("Trigger API error");
+    await harness.waitForSettledIdle(100);
+
+    expect(harness.providerRequests).toHaveLength(1);
+    const recoveryMsgs = harness.session.sessionManager
+      .getBranch()
+      .filter(
+        (entry) =>
+          entry.type === "custom_message" && entry.customType === LOOP_RECOVERY_MESSAGE_TYPE,
+      );
+    expect(recoveryMsgs).toHaveLength(0);
+  });
+
+  it("T16: cancels stale recovery timer across extension reload / shutdown", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 120 } } }),
+      ],
+      scriptedTurns: () => ({ kind: "thinking-loop" }),
+    });
+
+    await harness.session.prompt("Run T16");
+    await harness.session.extensionRunner.emit({
+      type: "session_shutdown",
+      reason: "reload",
+    });
+    await harness.waitForSettledIdle(200);
+
+    expect(harness.providerRequests).toHaveLength(1);
+  });
+
+  it("T17: restores exclusions on session reload without auto-resuming spontaneously", async () => {
+    const dir = createIsolatedTempDir("pi-lr-reload-");
+    tempDirs.push(dir);
+    const sm = SessionManager.create(dir, dir);
+
+    harness = await createPiSessionHarness({
+      cwd: dir,
+      sessionManager: sm,
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) =>
+        callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "After recovery." },
+    });
+
+    await harness.session.prompt("Initial loop");
+    await harness.waitForSettledIdle();
+    const sessionFile = sm.getSessionFile();
+    expect(sessionFile).toBeDefined();
+    harness.dispose();
+
+    const reopenedSm = SessionManager.open(sessionFile as string, dir);
+    harness = await createPiSessionHarness({
+      cwd: dir,
+      sessionManager: reopenedSm,
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: () => ({ kind: "text", text: "Follow-up turn." }),
+    });
+
+    await harness.waitForSettledIdle(120);
+    expect(harness.providerRequests).toHaveLength(0);
+
+    await harness.session.prompt("Continue manually");
+    await harness.waitForSettledIdle();
+    expect(harness.providerRequests).toHaveLength(1);
+    const wire = JSON.stringify(harness.providerRequests[0]?.messages ?? []);
+    expect(wire).not.toContain("THINKING LOOP");
+  });
+
+  it("T18: keeps clean blocks and tool structures when multiple thinking and output blocks exist", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 1) {
+          return {
+            kind: "text",
+            thinking: "Initial clean plan.",
+            text: "Part 1 done.\n\n[OUTPUT LOOP — truncated by loop-police]",
+            extraTextBlocks: ["Part 2 clean."],
+          };
+        }
+        return { kind: "text", text: "Final." };
+      },
+    });
+
+    await harness.session.prompt("Run T18");
+    await harness.session.prompt("Check next wire context");
+    await harness.waitForSettledIdle();
+
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).toContain("Initial clean plan.");
+    expect(secondWire).toContain("Part 1 done.");
+    expect(secondWire).toContain("Part 2 clean.");
+    expect(secondWire).not.toContain("OUTPUT LOOP — truncated by loop-police");
+  });
+});

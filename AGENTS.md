@@ -1,6 +1,6 @@
 # Agent Instructions
 
-This is a GitHub template repository. Read `README.md` and the relevant config files before changing anything. Agent Skills live under `.agents/skills/`.
+This repository implements the `pi-loop-recovery` Pi Package extension. Read `README.md`, `docs/plan.md`, and the relevant config files before changing anything. Agent Skills live under `.agents/skills/`.
 
 ## Workflow
 
@@ -20,10 +20,17 @@ Setup:
 
 Verification:
 
-- `bun run check`: runs `lint:md`, `lint:docs`, and `test` in that order.
+- `bun run check`: runs `lint:code`, `typecheck`, `lint:md`, and `lint:docs` followed by `test`.
+- `bun run format`: runs Biome check with `--write` on scoped source, test, script, and manifest files.
+- `bun run format:check`: runs Biome format check without modifying files.
+- `bun run lint:code`: runs `biome ci .` on scoped TypeScript, JavaScript, and JSON files.
+- `bun run typecheck`: runs `tsc --noEmit` in strict mode.
 - `bun run lint:md`: runs markdownlint-cli2 on Markdown files.
 - `bun run lint:docs`: runs textlint on `README.md`, `AGENTS.md`, and `docs/**/*.md`.
-- `bun run test`: runs Python unittest for workflow guards under `.github/tests`.
+- `bun run test`: runs `test:unit`, `test:smoke`, and `test:workflows` in that order.
+- `bun run test:unit`: runs Vitest unit, integration, and live RPC tests.
+- `bun run test:smoke`: runs `node scripts/verify-extension-load.mjs` to verify `jiti` loading.
+- `bun run test:workflows`: runs Python unittest for workflow guards under `.github/tests`.
 - `uv run prek run --all-files`: runs Git hooks on every file (Semgrep fetches `--config auto` rules over the network).
 - `uv run prek run --all-files --hook-stage manual`: runs `gitleaks-history` to scan the full Git history for secrets.
 

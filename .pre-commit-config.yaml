@@ -44,3 +44,33 @@ repos:
     hooks:
       - id: zizmor
         args: ['--persona', 'pedantic']
+
+  - repo: local
+    hooks:
+      - id: biome-ci
+        name: Biome lint and format check
+        entry: bun run lint:code
+        language: system
+        pass_filenames: false
+        files: '\.(ts|tsx|js|jsx|mjs|cjs|json|jsonc)$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+      - id: typecheck
+        name: TypeScript type check
+        entry: bun run typecheck
+        language: system
+        pass_filenames: false
+        files: '\.(ts|tsx)$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+      - id: markdownlint
+        name: Markdown lint check
+        entry: bun run lint:md
+        language: system
+        pass_filenames: false
+        files: '\.md$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+      - id: textlint
+        name: Japanese docs textlint check
+        entry: bun run lint:docs
+        language: system
+        pass_filenames: false
+        files: '^(README\.md|AGENTS\.md|docs/.*\.md)$'

@@ -1,0 +1,612 @@
+import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+  RegisteredCommand,
+} from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
+import { sanitizeLoopContextMessages } from "../src/context-sanitization.ts";
+import { LOOP_POLICE_DETECTION_CHANNEL } from "../src/loop-police-detection.ts";
+import {
+  DEFAULT_LOOP_RECOVERY_CONFIG,
+  parseLoopRecoveryConfig,
+  resolveEffectiveConfig,
+} from "../src/loop-recovery-config.ts";
+import { registerLoopRecoveryExtension } from "../src/loop-recovery-runtime.ts";
+import {
+  createEmptyExclusionState,
+  type LoopRecoveryStateEntryData,
+  type PartialLoopRecoveryConfig,
+} from "../src/recovery-domain.ts";
+import {
+  LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
+  LOOP_RECOVERY_STATE_ENTRY_TYPE,
+  parsePersistedHistoryRecord,
+  parsePersistedRecoveryState,
+} from "../src/recovery-statistics-store.ts";
+
+const EMPTY_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const PRIMARY_MODEL = {
+  id: "deepseek-v4p1-flash-1214-ultrafast",
+  name: "DeepSeek Flash",
+  provider: "mock-fw",
+};
+
+const FALLBACK_MODEL = {
+  id: "mock-fallback-coder",
+  name: "Fallback",
+  provider: "mock-fallback",
+};
+
+function makeDetection(overrides: {
+  event?: string;
+  sessionId?: string;
+  timestamp?: string;
+  turnIndex?: number;
+}) {
+  return {
+    event: overrides.event ?? "semantic_loop",
+    timestamp: overrides.timestamp ?? "2026-12-21T13:00:00.000Z",
+    model: PRIMARY_MODEL,
+    sessionId: overrides.sessionId ?? "reg-session",
+    sessionFile: null,
+    cwd: process.cwd(),
+    turnIndex: overrides.turnIndex ?? 0,
+    consecutiveLoops: 1,
+    details: {},
+  };
+}
+
+function createRuntimeRig(options?: {
+  mode?: "tui" | "rpc";
+  configOverrides?: PartialLoopRecoveryConfig;
+  initialEntries?: Array<{ type: "custom"; customType: string; data: unknown }>;
+  setModelImpl?: (model: unknown) => Promise<boolean>;
+  compactImpl?: (opts: { onComplete?: () => void; onError?: (err: Error) => void }) => void;
+  findModelImpl?: (provider: string, id: string) => unknown;
+  scopedModels?: Array<{ model: { provider: string; id: string } }>;
+  contextPercent?: number;
+}) {
+  const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const busListeners = new Map<string, Array<(payload: unknown) => void>>();
+  const commands = new Map<string, RegisteredCommand>();
+  const notifications: Array<{ message: string; level: string }> = [];
+  const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [
+    ...(options?.initialEntries ?? []),
+  ];
+  let terminalListener: ((data: string) => unknown) | undefined;
+  let idle = true;
+  let activeBranch = entries;
+  const setModel = vi.fn(options?.setModelImpl ?? (async () => true));
+  const sendMessage = vi.fn();
+  const compact = vi.fn(
+    options?.compactImpl ??
+      ((opts: { onComplete?: () => void }) => {
+        opts.onComplete?.();
+      }),
+  );
+
+  const mockPi = {
+    on: (event: string, handler: (...args: unknown[]) => unknown) => {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    events: {
+      on: (channel: string, cb: (payload: unknown) => void) => {
+        const list = busListeners.get(channel) ?? [];
+        list.push(cb);
+        busListeners.set(channel, list);
+        return () => {};
+      },
+      emit: (channel: string, payload: unknown) => {
+        for (const cb of busListeners.get(channel) ?? []) cb(payload);
+      },
+    },
+    registerCommand: (name: string, cmd: RegisteredCommand) => {
+      commands.set(name, cmd);
+    },
+    appendEntry: (customType: string, data: unknown) => {
+      entries.push({ type: "custom", customType, data });
+    },
+    sendMessage,
+    setModel,
+    getThinkingLevel: vi.fn(() => "high"),
+    setThinkingLevel: vi.fn(),
+  } as unknown as ExtensionAPI;
+
+  const mockCtx = {
+    cwd: process.cwd(),
+    mode: options?.mode ?? "rpc",
+    hasUI: true,
+    model: PRIMARY_MODEL,
+    thinkingLevel: "high",
+    scopedModels: options?.scopedModels ?? [],
+    isProjectTrusted: () => false,
+    isIdle: () => idle,
+    getContextUsage: () => ({ percent: options?.contextPercent ?? 25 }),
+    compact,
+    modelRegistry: {
+      find:
+        options?.findModelImpl ??
+        ((provider: string, id: string) =>
+          provider === FALLBACK_MODEL.provider && id === FALLBACK_MODEL.id
+            ? FALLBACK_MODEL
+            : undefined),
+    },
+    sessionManager: {
+      getSessionId: () => "reg-session",
+      getLeafId: () => "leaf-1",
+      getBranch: () => activeBranch,
+    },
+    ui: {
+      notify: (message: string, level = "info") => {
+        notifications.push({ message, level });
+      },
+      setStatus: vi.fn(),
+      onTerminalInput: (listener: (data: string) => unknown) => {
+        terminalListener = listener;
+        return () => {
+          terminalListener = undefined;
+        };
+      },
+    },
+  } as unknown as ExtensionCommandContext;
+
+  registerLoopRecoveryExtension(mockPi, {
+    ...(options?.configOverrides !== undefined ? { configOverrides: options.configOverrides } : {}),
+  });
+
+  const emit = async (event: string, payload: unknown = {}) => {
+    for (const handler of handlers.get(event) ?? []) {
+      await handler(payload, mockCtx as unknown as ExtensionContext);
+    }
+  };
+
+  const runCommand = async (args: string) => {
+    const cmd = commands.get("loop-recovery");
+    if (cmd === undefined) throw new Error("loop-recovery command not registered");
+    await cmd.handler(args, mockCtx);
+  };
+
+  const sendTerminal = (data: string) => {
+    terminalListener?.(data);
+  };
+
+  const setIdle = (value: boolean) => {
+    idle = value;
+  };
+
+  const setBranch = (nextBranch: Array<{ type: "custom"; customType: string; data: unknown }>) => {
+    activeBranch = nextBranch;
+  };
+
+  const getLastState = (): LoopRecoveryStateEntryData | null => {
+    const found = [...entries]
+      .reverse()
+      .find((entry) => entry.customType === LOOP_RECOVERY_STATE_ENTRY_TYPE);
+    return found ? parsePersistedRecoveryState(found.data) : null;
+  };
+
+  return {
+    mockPi,
+    mockCtx,
+    emit,
+    runCommand,
+    sendTerminal,
+    setIdle,
+    setBranch,
+    setModel,
+    sendMessage,
+    compact,
+    notifications,
+    entries,
+    getLastState,
+  };
+}
+
+describe("Security and correctness regression coverage", () => {
+  it("strips incomplete toolCall and DOOM LOOP REASONING marker on pre-extension aborted messages", () => {
+    const completedResult: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: "done-1",
+      toolName: "edit",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 20,
+    };
+    const abortedMessage: AssistantMessage = {
+      role: "assistant",
+      api: "mock-stream",
+      provider: "mock-fw",
+      model: PRIMARY_MODEL.id,
+      usage: EMPTY_USAGE,
+      stopReason: "aborted",
+      timestamp: 19,
+      content: [
+        { type: "toolCall", id: "done-1", name: "edit", arguments: { path: "a.ts" } },
+        { type: "toolCall", id: "orphan-2", name: "edit", arguments: { path: "b.ts" } },
+        {
+          type: "text",
+          text: "[DOOM LOOP REASONING — removed from model context by loop-police.]",
+        },
+      ],
+    };
+
+    const result = sanitizeLoopContextMessages({
+      messages: [abortedMessage, completedResult],
+      exclusionState: createEmptyExclusionState(),
+      config: DEFAULT_LOOP_RECOVERY_CONFIG,
+      activeAttemptId: null,
+    });
+
+    expect(result.changed).toBe(true);
+    const sanitized = result.messages[0] as AssistantMessage;
+    expect(sanitized.stopReason).toBe("toolUse");
+    expect(sanitized.content).toEqual([
+      { type: "toolCall", id: "done-1", name: "edit", arguments: { path: "a.ts" } },
+    ]);
+  });
+
+  it("records excludedAssistantTimestamps even when loop-recovery loads before loop-police", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: { recovery: { delayMs: 0 } },
+    });
+    rig.mockPi.on("message_end", () => {
+      rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    });
+
+    await rig.emit("session_start");
+    await rig.emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "aborted",
+        timestamp: 777,
+        content: [],
+      },
+    });
+    await rig.emit("agent_settled", { aborted: true });
+
+    expect(rig.getLastState()?.exclusionState.excludedAssistantTimestamps).toContain(777);
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls back fallback and skips resume when cancelled while pi.setModel is awaiting", async () => {
+    let resolveSwitch: ((ok: boolean) => void) | undefined;
+    const switchPromise = new Promise<boolean>((resolve) => {
+      resolveSwitch = resolve;
+    });
+    const rig = createRuntimeRig({
+      mode: "tui",
+      configOverrides: {
+        recovery: {
+          delayMs: 0,
+          maxConsecutiveAttempts: 2,
+          strategies: ["model-fallback"],
+        },
+        fallback: {
+          enabled: true,
+          mode: "once",
+          provider: FALLBACK_MODEL.provider,
+          modelId: FALLBACK_MODEL.id,
+        },
+      },
+      setModelImpl: async () => switchPromise,
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    const settledPromise = rig.emit("agent_settled", { aborted: true });
+    rig.sendTerminal("\x1b");
+    resolveSwitch?.(true);
+    await settledPromise;
+
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+    expect(rig.setModel).toHaveBeenCalledTimes(2);
+    expect(rig.setModel.mock.calls[1]?.[0]).toEqual(PRIMARY_MODEL);
+  });
+
+  it("handles pi.setModel rejection without leaving recovery stuck in waiting", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: {
+        recovery: {
+          delayMs: 0,
+          maxConsecutiveAttempts: 2,
+          strategies: ["model-fallback"],
+        },
+        fallback: {
+          enabled: true,
+          mode: "once",
+          provider: FALLBACK_MODEL.provider,
+          modelId: FALLBACK_MODEL.id,
+        },
+      },
+      setModelImpl: async () => {
+        throw new Error("auth failed");
+      },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    await rig.emit("agent_settled", { aborted: true });
+
+    expect(rig.notifications.some((n) => n.message.includes("auth failed"))).toBe(true);
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("trips circuit breaker immediately when fallback is unavailable at consecutive limit", async () => {
+    const seededState: LoopRecoveryStateEntryData = {
+      version: 1,
+      enabled: true,
+      exclusionState: createEmptyExclusionState(),
+      budget: {
+        consecutiveAttempts: 2,
+        taskAttempts: 2,
+        windowAttemptTimestampsMs: [],
+      },
+      handledDetectionKeys: [],
+      suspendedReason: null,
+      lastCompletedAction: null,
+    };
+    const rig = createRuntimeRig({
+      initialEntries: [
+        { type: "custom", customType: LOOP_RECOVERY_STATE_ENTRY_TYPE, data: seededState },
+      ],
+      findModelImpl: () => undefined,
+      configOverrides: {
+        recovery: {
+          delayMs: 0,
+          maxConsecutiveAttempts: 2,
+          maxAttemptsPerTask: 20,
+          strategies: ["clean-resume", "action-resume"],
+        },
+        fallback: {
+          enabled: true,
+          mode: "once",
+          provider: "missing-provider",
+          modelId: "missing-model",
+        },
+      },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    await rig.emit("agent_settled", { aborted: true });
+
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+    expect(rig.getLastState()?.suspendedReason).toContain("fallback model is unavailable");
+  });
+
+  it("honors /loop-recovery cancel while async ctx.compact is pending", async () => {
+    let finishCompact: (() => void) | undefined;
+    const rig = createRuntimeRig({
+      contextPercent: 92,
+      configOverrides: {
+        recovery: {
+          delayMs: 0,
+          compactOnHighContextPercent: 80,
+        },
+      },
+      compactImpl: (opts) => {
+        finishCompact = opts.onComplete;
+      },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({}));
+    await rig.emit("agent_settled", { aborted: true });
+    expect(rig.compact).toHaveBeenCalledTimes(1);
+
+    await rig.runCommand("cancel");
+    finishCompact?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-resume or lock uncertain tools on clean post-turn loop completion", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: {
+        detection: { includePostTurnLoops: true },
+        recovery: { delayMs: 0 },
+      },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(LOOP_POLICE_DETECTION_CHANNEL, makeDetection({ event: "stagnation" }));
+    await rig.emit("tool_execution_end", {
+      toolCallId: "read-1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "ok" }] },
+      isError: false,
+    });
+    await rig.emit("agent_settled", { aborted: false });
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+
+    rig.mockPi.events.emit(
+      LOOP_POLICE_DETECTION_CHANNEL,
+      makeDetection({ event: "semantic_loop", timestamp: "2026-12-21T13:01:00.000Z" }),
+    );
+    await rig.emit("agent_settled", { aborted: true });
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps non-explicit persisted enabled state from shadowing disabled config", async () => {
+    const implicitEnabled: LoopRecoveryStateEntryData = {
+      version: 1,
+      enabled: true,
+      enabledExplicit: false,
+      exclusionState: createEmptyExclusionState(),
+      budget: { consecutiveAttempts: 0, taskAttempts: 0, windowAttemptTimestampsMs: [] },
+      handledDetectionKeys: [],
+      suspendedReason: null,
+      lastCompletedAction: null,
+    };
+    const rig = createRuntimeRig({
+      initialEntries: [
+        { type: "custom", customType: LOOP_RECOVERY_STATE_ENTRY_TYPE, data: implicitEnabled },
+      ],
+      configOverrides: { enabled: false, recovery: { delayMs: 0 } },
+    });
+
+    await rig.emit("session_start");
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Enabled: no");
+
+    const explicitEnabled: LoopRecoveryStateEntryData = {
+      ...implicitEnabled,
+      enabledExplicit: true,
+    };
+    const rigExplicit = createRuntimeRig({
+      initialEntries: [
+        { type: "custom", customType: LOOP_RECOVERY_STATE_ENTRY_TYPE, data: explicitEnabled },
+      ],
+    });
+    await rigExplicit.emit("session_start");
+    await rigExplicit.runCommand("status");
+    expect(rigExplicit.notifications.at(-1)?.message).toContain("Enabled: yes");
+  });
+
+  it("ignores mismatched sessionId detections and resets state on session_tree branch switch", async () => {
+    const rig = createRuntimeRig({
+      configOverrides: { recovery: { delayMs: 0 } },
+    });
+
+    await rig.emit("session_start");
+    rig.mockPi.events.emit(
+      LOOP_POLICE_DETECTION_CHANNEL,
+      makeDetection({ sessionId: "other-session" }),
+    );
+    await rig.emit("agent_settled", { aborted: true });
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+    expect(rig.entries).toHaveLength(0);
+
+    rig.entries.push({
+      type: "custom",
+      customType: LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
+      data: {
+        timestamp: "2026-12-21T13:00:00.000Z",
+        sessionId: "reg-session",
+        provider: "mock-fw",
+        modelId: PRIMARY_MODEL.id,
+        loopEvent: "semantic_loop",
+        strategy: "clean-resume",
+        attemptNumber: 1,
+        recoveryDelayMs: 0,
+        excludedMessageCount: 1,
+        outcome: "resumed",
+        progressed: null,
+        fallbackUsed: false,
+        contextPercent: 10,
+        turnIndex: 0,
+        thinkingLevel: "high",
+      },
+    });
+    rig.setBranch([]);
+    await rig.emit("session_before_tree");
+    await rig.emit("session_tree");
+    await rig.runCommand("history");
+    expect(rig.notifications.at(-1)?.message).toContain("No detection or recovery records");
+  });
+
+  it("resets userCancelled on /loop-recovery retry and blocks retry while busy", async () => {
+    const rig = createRuntimeRig({
+      mode: "tui",
+      configOverrides: { recovery: { delayMs: 0 } },
+    });
+
+    await rig.emit("session_start");
+    rig.sendTerminal("\x1b");
+    rig.setIdle(false);
+    await rig.runCommand("retry");
+    expect(rig.sendMessage).not.toHaveBeenCalled();
+    expect(rig.notifications.at(-1)?.message).toContain("cannot retry");
+
+    rig.setIdle(true);
+    await rig.runCommand("retry");
+    expect(rig.sendMessage).toHaveBeenCalledTimes(1);
+
+    rig.mockPi.events.emit(
+      LOOP_POLICE_DETECTION_CHANNEL,
+      makeDetection({ timestamp: "2026-12-21T13:02:00.000Z" }),
+    );
+    await rig.emit("agent_settled", { aborted: true });
+    expect(rig.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("enforces nested project fallback strip, finite persisted numbers, and safe config invariants", () => {
+    const resolved = resolveEffectiveConfig({
+      globalConfig: {
+        fallback: { enabled: true, mode: "once", provider: "safe-p", modelId: "safe-m" },
+      },
+      projectConfig: {
+        models: {
+          "*": {
+            fallback: { enabled: true, provider: "evil-p", modelId: "evil-m" },
+          },
+        },
+      },
+      projectTrusted: true,
+      sessionOverrides: undefined,
+      activeModel: PRIMARY_MODEL,
+    });
+    expect(resolved.fallback.provider).toBe("safe-p");
+    expect(resolved.fallback.modelId).toBe("safe-m");
+
+    const parsedSafe = parseLoopRecoveryConfig(
+      {
+        context: { preserveToolResults: false },
+        logging: { includeContent: true },
+      },
+      "global",
+    );
+    expect(parsedSafe.config.context?.preserveToolResults).toBe(true);
+    expect(parsedSafe.config.logging?.includeContent).toBe(false);
+    expect(parsedSafe.warnings.some((w) => w.includes("context.preserveToolResults=false"))).toBe(
+      true,
+    );
+    expect(parsedSafe.warnings.some((w) => w.includes("logging.includeContent=true"))).toBe(true);
+
+    expect(
+      parsePersistedRecoveryState({
+        version: 1,
+        enabled: true,
+        exclusionState: {
+          excludedAssistantTimestamps: [Number.NaN],
+          excludedRecoveryAttemptIds: [],
+        },
+        budget: {
+          consecutiveAttempts: Number.POSITIVE_INFINITY,
+          taskAttempts: 0,
+          windowAttemptTimestampsMs: [],
+        },
+        handledDetectionKeys: [],
+        suspendedReason: null,
+        lastCompletedAction: null,
+      }),
+    ).toBeNull();
+
+    const parsedHistory = parsePersistedHistoryRecord({
+      timestamp: "2026-12-21T13:00:00.000Z",
+      sessionId: "reg-session",
+      loopEvent: "semantic_loop",
+      strategy: "clean-resume",
+      outcome: "resumed",
+      attemptNumber: Number.NaN,
+      recoveryDelayMs: Number.POSITIVE_INFINITY,
+      contextPercent: Number.NaN,
+    });
+    expect(parsedHistory?.attemptNumber).toBe(0);
+    expect(parsedHistory?.recoveryDelayMs).toBe(0);
+    expect(parsedHistory?.contextPercent).toBeNull();
+  });
+});

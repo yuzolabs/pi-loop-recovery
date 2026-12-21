@@ -38,6 +38,9 @@
       "style": {
         "useImportType": "error"
       },
+      "complexity": {
+        "useLiteralKeys": "off"
+      },
       "nursery": {
         "noFloatingPromises": "error",
         "useExhaustiveSwitchCases": "error"

@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerLoopRecoveryExtension } from "../src/loop-recovery-runtime.ts";
 
-/** Minimal Phase 0 extension entry point replaced by the full runtime in Phase 2. */
-export default function registerLoopRecoveryExtension(_pi: ExtensionAPI): void {
-  // Intentionally empty until Phase 2 wires lifecycle hooks.
+/** Pi package entry point registering automatic loop recovery hooks and commands. */
+export default function (pi: ExtensionAPI): void {
+  registerLoopRecoveryExtension(pi);
 }

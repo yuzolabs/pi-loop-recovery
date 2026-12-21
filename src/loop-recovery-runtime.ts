@@ -326,6 +326,9 @@ export function registerLoopRecoveryExtension(
     if (markUserCancelled) {
       userCancelled = true;
     }
+    if (markUserCancelled || outcome === "cancelled" || outcome === "skipped-user-abort") {
+      markPendingResumedProgress(ctx, false);
+    }
     if (machineState.kind === "waiting") {
       recordHistory(ctx, {
         detection: machineState.detection,
@@ -829,22 +832,26 @@ export function registerLoopRecoveryExtension(
 
   pi.on("session_before_switch", (_event, ctx) => {
     activeGeneration += 1;
+    pendingResumedRecord = null;
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
   pi.on("session_before_fork", (_event, ctx) => {
     activeGeneration += 1;
+    pendingResumedRecord = null;
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
   pi.on("session_before_tree", (_event, ctx) => {
     activeGeneration += 1;
+    pendingResumedRecord = null;
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
   pi.on("session_tree", (_event, ctx) => {
     latestContext = ctx;
     detector.resetTask();
+    pendingResumedRecord = null;
     activeAttemptId = null;
     lastRecoveryAttemptId = null;
     lastExcludedMessageCount = 0;
@@ -861,6 +868,7 @@ export function registerLoopRecoveryExtension(
     activeGeneration += 1;
     clearPendingTimer();
     detachTerminalListener();
+    pendingResumedRecord = null;
     latestContext = ctx;
   });
 
@@ -897,6 +905,7 @@ export function registerLoopRecoveryExtension(
       if (machineState.kind === "waiting" || machineState.kind === "detected") {
         cancelPendingRecovery(ctx, "cancelled", false);
       }
+      markPendingResumedProgress(ctx, false);
       detector.resetTask();
       budget = resetTaskRetryBudget(budget, nowMs());
       progressSnapshot = createEmptyProgressTracker();
@@ -1070,6 +1079,14 @@ export function registerLoopRecoveryExtension(
     latestContext = ctx;
     if (event.message.role !== "assistant") return;
 
+    if (
+      event.message.stopReason === "error" ||
+      event.message.stopReason === "aborted" ||
+      event.message.stopReason === "length"
+    ) {
+      markPendingResumedProgress(ctx, false);
+    }
+
     if (event.message.stopReason === "error") {
       if (machineState.kind === "detected" || machineState.kind === "waiting") {
         cancelPendingRecovery(ctx, "cancelled", false);
@@ -1102,7 +1119,7 @@ export function registerLoopRecoveryExtension(
       });
       if (hit !== null) {
         const detection = buildDetectedEvent(ctx, hit);
-        if (event.message.stopReason === "length") {
+        if (event.message.stopReason === "length" || hit.kind === "reasoning_stagnation") {
           for (const block of event.message.content) {
             if (block.type === "toolCall" && block.id.length > 0) {
               blockedToolCallIds.add(block.id);
@@ -1111,6 +1128,9 @@ export function registerLoopRecoveryExtension(
           recordAbortedAssistantExclusion(event.message.timestamp, null);
           ingestDetection(detection);
           ctx.abort();
+          if (hit.kind === "reasoning_stagnation") {
+            return { message: { ...event.message, stopReason: "aborted" } };
+          }
           return;
         }
         ingestDetection(detection);

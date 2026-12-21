@@ -4,6 +4,7 @@ const RATE_WINDOW_MS = 60_000;
 const MAX_SIGNATURE_HISTORY = 64;
 
 const READ_ONLY_COMMANDS = new Set([
+  "cd",
   "cat",
   "head",
   "tail",
@@ -38,9 +39,10 @@ const READ_ONLY_COMMANDS = new Set([
   "get-location",
 ]);
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "log", "diff", "show"]);
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "branch", "rev-parse"]);
 
-const SHELL_CONTROL_TOKENS = ["&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r"];
+const DISALLOWED_READONLY_TOKENS = ["`", "$(", ">", "<", "\n", "\r"];
+const SHELL_SEGMENT_PATTERN = /&&|\|\||;|\|/;
 
 const SEARCH_OR_META_TOOLS = new Set([
   "ffgrep",
@@ -121,18 +123,45 @@ function appendBoundedSignature(signatures: readonly string[], signature: string
     : next;
 }
 
+function isReadOnlyGitCommand(tokens: readonly string[]): boolean {
+  let index = 1;
+  while (index < tokens.length) {
+    const token = tokens[index] ?? "";
+    if (token === "-C" || token === "-c" || token === "--git-dir" || token === "--work-tree") {
+      index += 2;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const subcommand = (tokens[index] ?? "").toLowerCase();
+  return READ_ONLY_GIT_SUBCOMMANDS.has(subcommand);
+}
+
+function isReadOnlySegment(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (trimmed.length === 0 || trimmed.includes("&")) return false;
+  const tokens = trimmed.split(/\s+/);
+  const head = (tokens[0] ?? "").toLowerCase();
+  if (head === "git") return isReadOnlyGitCommand(tokens);
+  return READ_ONLY_COMMANDS.has(head);
+}
+
 function isSingleReadOnlyCommand(command: string): boolean {
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  for (const token of SHELL_CONTROL_TOKENS) {
+  for (const token of DISALLOWED_READONLY_TOKENS) {
     if (trimmed.includes(token)) return false;
   }
-  const tokens = trimmed.split(/\s+/);
-  const head = (tokens[0] ?? "").toLowerCase();
-  if (head === "git") {
-    return READ_ONLY_GIT_SUBCOMMANDS.has((tokens[1] ?? "").toLowerCase());
-  }
-  return READ_ONLY_COMMANDS.has(head);
+  const segments = trimmed
+    .split(SHELL_SEGMENT_PATTERN)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (segments.length === 0) return false;
+  return segments.every((segment) => isReadOnlySegment(segment));
 }
 
 function classifyExtensionTool(toolKey: string): "search" | "action" | null {
@@ -255,6 +284,9 @@ export function classifyToolProgress(input: {
 
   if (toolKey === "bash" || toolKey === "powershell") {
     const command = normalizeStringArg(args, "command");
+    if (command.trim().length === 0) {
+      return { progress: "none", nextSnapshot: snapshot };
+    }
     const sig = buildCommandSignature(command, resultText);
     if (isSingleReadOnlyCommand(command)) {
       if (snapshot.readOnlyCommandSignatures.includes(sig)) {

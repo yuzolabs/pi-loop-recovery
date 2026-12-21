@@ -434,6 +434,89 @@ describe("Recovery Ladder and progress budgets", () => {
     expect(mcpAct.progress).toBe("strong");
   });
 
+  it("treats empty and compound read-only bash commands as non-strong progress", () => {
+    let snapshot = createEmptyProgressTracker();
+
+    const empty = classifyToolProgress({
+      toolName: "bash",
+      args: {},
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(empty.progress).toBe("none");
+    snapshot = empty.nextSnapshot;
+
+    const piped = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cat src/a.ts | head -n 20" },
+      resultText: "file content",
+      isError: false,
+      snapshot,
+    });
+    expect(piped.progress).toBe("weak");
+    snapshot = piped.nextSnapshot;
+
+    const pipedRepeat = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cat src/a.ts | head -n 20" },
+      resultText: "file content",
+      isError: false,
+      snapshot,
+    });
+    expect(pipedRepeat.progress).toBe("none");
+    snapshot = pipedRepeat.nextSnapshot;
+
+    const gitCompound = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cd src && git --no-pager diff --stat" },
+      resultText: "1 file changed",
+      isError: false,
+      snapshot,
+    });
+    expect(gitCompound.progress).toBe("weak");
+    snapshot = gitCompound.nextSnapshot;
+
+    const gitCompoundRepeat = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cd src && git --no-pager diff --stat" },
+      resultText: "1 file changed",
+      isError: false,
+      snapshot,
+    });
+    expect(gitCompoundRepeat.progress).toBe("none");
+    snapshot = gitCompoundRepeat.nextSnapshot;
+
+    const gitDir = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "git -C src status --short" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(gitDir.progress).toBe("weak");
+    snapshot = gitDir.nextSnapshot;
+
+    const redirect = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "cat src/a.ts > src/out.ts" },
+      resultText: "",
+      isError: false,
+      snapshot,
+    });
+    expect(redirect.progress).toBe("strong");
+    snapshot = redirect.nextSnapshot;
+
+    const teePipe = classifyToolProgress({
+      toolName: "bash",
+      args: { command: "rg foo src | tee out.txt" },
+      resultText: "match",
+      isError: false,
+      snapshot,
+    });
+    expect(teePipe.progress).toBe("strong");
+  });
+
   it("removes stale failed loop-recovery prompts so only the active strategy prompt stays on wire", async () => {
     let clockMs = 1_700_000_000_000;
     harness = await createPiSessionHarness({

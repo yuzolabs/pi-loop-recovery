@@ -21,6 +21,7 @@ import {
 
 const CONTEXT_BENCHMARK_MESSAGES = 200;
 const CONTEXT_BENCHMARK_ITERATIONS = 100;
+const STREAM_CHECK_INTERVAL_CHARS = 384;
 
 const ZERO_USAGE: Usage = {
   input: 0,
@@ -41,6 +42,8 @@ interface HistoryGroup {
   resumed: number;
   suspended: number;
   progressedTrue: number;
+  progressedMeasured: number;
+  progressedUnknown: number;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -98,7 +101,7 @@ function normalizeRuleName(summary: string): string {
   return summary;
 }
 
-function detectTextRule(text: string): string | null {
+function detectTextRuleAt(text: string): string | null {
   if (text.length === 0) return null;
   const tailHit = detectExactTailPeriod(text);
   if (tailHit !== null) return "exact-period";
@@ -109,7 +112,25 @@ function detectTextRule(text: string): string | null {
   return null;
 }
 
-function detectToolPayloadRule(text: string): string | null {
+function detectTextRule(text: string): string | null {
+  if (text.length === 0) return null;
+  const checkpoints: number[] = [];
+  for (
+    let length = STREAM_CHECK_INTERVAL_CHARS;
+    length < text.length;
+    length += STREAM_CHECK_INTERVAL_CHARS
+  ) {
+    checkpoints.push(length);
+  }
+  checkpoints.push(text.length);
+  for (const length of checkpoints) {
+    const hit = detectTextRuleAt(text.slice(0, length));
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+function detectToolPayloadRuleAt(text: string): string | null {
   if (text.length === 0) return null;
   const tailHit = detectExactTailPeriod(text, {
     minPeriod: 64,
@@ -118,6 +139,28 @@ function detectToolPayloadRule(text: string): string | null {
   if (tailHit !== null) return "exact-period";
   const lineHit = detectNormalizedLineLoop(text);
   if (lineHit !== null) return normalizeRuleName(lineHit.summary);
+  return null;
+}
+
+function detectToolPayloadRule(text: string): string | null {
+  if (text.length === 0) return null;
+  const checkpoints: number[] = [];
+  for (
+    let length = STREAM_CHECK_INTERVAL_CHARS;
+    length < text.length;
+    length += STREAM_CHECK_INTERVAL_CHARS
+  ) {
+    if (length >= 256) checkpoints.push(length);
+  }
+  if (text.length >= 256) {
+    checkpoints.push(text.length);
+  } else {
+    return detectToolPayloadRuleAt(text);
+  }
+  for (const length of checkpoints) {
+    const hit = detectToolPayloadRuleAt(text.slice(0, length));
+    if (hit !== null) return hit;
+  }
   return null;
 }
 
@@ -256,6 +299,7 @@ function main(): void {
   let assistantResponses = 0;
   let normalResponses = 0;
   let interruptedResponses = 0;
+  let errorResponses = 0;
   let normalTextResponses = 0;
   let normalTextHitResponses = 0;
   let normalThinkingResponses = 0;
@@ -313,8 +357,11 @@ function main(): void {
       assistantResponses += 1;
 
       const stopReason = typeof message["stopReason"] === "string" ? message["stopReason"] : "stop";
-      const interrupted =
-        stopReason === "aborted" || stopReason === "length" || stopReason === "error";
+      if (stopReason === "error") {
+        errorResponses += 1;
+        continue;
+      }
+      const interrupted = stopReason === "aborted" || stopReason === "length";
       if (interrupted) {
         interruptedResponses += 1;
       } else {
@@ -405,11 +452,18 @@ function main(): void {
         resumed: 0,
         suspended: 0,
         progressedTrue: 0,
+        progressedMeasured: 0,
+        progressedUnknown: 0,
       };
       group.total += 1;
       if (record.outcome === "resumed") {
         group.resumed += 1;
-        if (record.progressed === true) group.progressedTrue += 1;
+        if (record.progressed === null) {
+          group.progressedUnknown += 1;
+        } else {
+          group.progressedMeasured += 1;
+          if (record.progressed) group.progressedTrue += 1;
+        }
       }
       if (record.outcome === "suspended") group.suspended += 1;
       historyGroups.set(key, group);
@@ -427,7 +481,7 @@ function main(): void {
   const lines: string[] = [
     "pi-loop-recovery session corpus evaluation",
     `Session files scanned: ${sessionFiles}${skippedFiles > 0 ? ` (skipped ${skippedFiles})` : ""}`,
-    `Assistant responses: ${assistantResponses} (normal ${normalResponses}, interrupted ${interruptedResponses})`,
+    `Assistant responses: ${assistantResponses} (normal ${normalResponses}, interrupted ${interruptedResponses}, error ${errorResponses})`,
     "",
     "Rule hits (normal completed vs interrupted):",
   ];
@@ -467,9 +521,12 @@ function main(): void {
     for (const [key, group] of sortedGroups) {
       const decided = group.resumed + group.suspended;
       const resumeRate = decided === 0 ? 0 : (group.resumed / decided) * 100;
-      const progressRate = group.resumed === 0 ? 0 : (group.progressedTrue / group.resumed) * 100;
+      const progressRate =
+        group.progressedMeasured === 0
+          ? 0
+          : (group.progressedTrue / group.progressedMeasured) * 100;
       lines.push(
-        `  ${key}: total=${group.total}, resumed=${group.resumed}, progressed=${group.progressedTrue}, suspended=${group.suspended}, resumeRate=${resumeRate.toFixed(1)}%, progressRate=${progressRate.toFixed(1)}%`,
+        `  ${key}: total=${group.total}, resumed=${group.resumed}, progressed=${group.progressedTrue}/${group.progressedMeasured}, unknown=${group.progressedUnknown}, suspended=${group.suspended}, resumeRate=${resumeRate.toFixed(1)}%, progressRate=${progressRate.toFixed(1)}%`,
       );
     }
   }

@@ -481,14 +481,14 @@ function splitParagraphBlocks(text: string): ConceptBlock[] {
         fenceOpen = false;
         blockStart = newlineIndex === -1 ? len : lineEnd + 1;
       }
-    } else if (fenceOpen) {
-      // Skip lines inside a fenced code block so blank lines do not create paragraphs.
-    } else if (trimmedLine.length === 0) {
-      flushBlock(cursor);
-      blockStart = newlineIndex === -1 ? len : lineEnd + 1;
-    } else {
-      if (blockLines.length === 0) blockStart = cursor;
-      blockLines.push(line);
+    } else if (!fenceOpen) {
+      if (trimmedLine.length === 0) {
+        flushBlock(cursor);
+        blockStart = newlineIndex === -1 ? len : lineEnd + 1;
+      } else {
+        if (blockLines.length === 0) blockStart = cursor;
+        blockLines.push(line);
+      }
     }
 
     if (newlineIndex === -1) break;
@@ -1259,11 +1259,7 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
         return null;
       }
 
-      if (
-        !input.includePostTurnLoops ||
-        message.stopReason === "aborted" ||
-        message.stopReason === "error"
-      ) {
+      if (!input.includePostTurnLoops || message.stopReason !== "toolUse") {
         return null;
       }
 

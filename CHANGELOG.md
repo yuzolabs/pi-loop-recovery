@@ -6,11 +6,11 @@ All notable changes to `pi-loop-recovery` will be documented in this file.
 
 ### Added
 
-- Signature-based progress tracking for successful `bash` and `powershell` commands in `src/recovery-progress-tracker.ts`, distinguishing single read-only commands (`weak` on first sight, `none` on duplicate) from verification/execution commands (`strong` on first sight, `none` on duplicate without intervening edits).
+- Signature-based progress tracking for successful `bash` and `powershell` commands in `src/recovery-progress-tracker.ts`, distinguishing read-only commands (including compound commands split by `&&`, `||`, `;`, or `|` where every segment is read-only, such as `cd` and flagged `git` forms like `git --no-pager` and `git -C <dir>`, while excluding redirects and subshell substitutions; `weak` on first sight, `none` on duplicate) from empty commands (`none`) and verification/execution commands (`strong` on first sight, `none` on duplicate without intervening edits).
 - Signature-based classification for companion extension tools in `src/recovery-progress-tracker.ts`, treating search, inspection, and metadata tools (`ffgrep`, `fffind`, `web_search`, `get_search_content`, `fetch_content`, `cbm_*`, `observe_ui`, `search_ui`, `inspect_ui`, `find_roots`, `todo`, `list_agents`, `delegate_status`, MCP `read`/`snapshot`/`tabs`, etc.) as `weak` and delegation/interaction/UI action tools (`subagent`, `delegate`, `delegate_batch`, `delegate_followup`, `ask_user_question`, `codemode`, `act_ui`, MCP `act`/`navigate`, etc.) as `strong`.
 - Recovery history telemetry fields (`summary` rule identifier only without body text, and `lastCompletedAction`) in `src/recovery-domain.ts`, `src/recovery-statistics-store.ts`, and `src/loop-recovery-runtime.ts`, with backward compatibility for older records and post-hoc progress updates stored in `loop-recovery:history-progress`.
-- `Recovery progress: <progressed>/<resumed> (<rate>%)` summary line in `/loop-recovery status`, and rule identifier plus `progressed` status in `/loop-recovery history`.
-- Offline evaluation CLI (`bun run eval:sessions`, `scripts/evaluate-sessions.ts`) that scans `~/.pi/agent/sessions` (or a path passed via positional argument or `--path`) read-only and outputs only aggregate metrics (rule fire counts by completion vs abort, potential false positives, average `context` hook latency at 200 messages, and per-model/per-strategy recovery history) without logging raw content or prompts.
+- `Recovery progress` summary line in `/loop-recovery status` computing the effective recovery rate using only records with a determined `progressed` value as the denominator and reporting legacy `null` records as `unknown`, plus rule identifier and `progressed` status in `/loop-recovery history`.
+- Offline evaluation CLI (`bun run eval:sessions`, `scripts/evaluate-sessions.ts`) that scans `~/.pi/agent/sessions` (or a path passed via positional argument or `--path`) read-only and outputs only aggregate metrics (rule fire counts by completion vs abort with `stopReason === "error"` counted separately, simulated streaming checks at `streamCheckIntervalChars` (384-character) steps, potential false positives, average `context` hook latency at 200 messages, and per-model/per-strategy recovery history using the same determined-only denominator with `unknown` counts) without logging raw content or prompts.
 - Coexistence tests (`tests/coexistence.test.ts`) covering sessions mixing companion extension tools (`ffgrep`, `todo`, `subagent`, `ask_user_question`) with `ui_prompt_start` / `ui_prompt_end`.
 
 ### Changed
@@ -24,7 +24,8 @@ All notable changes to `pi-loop-recovery` will be documented in this file.
 - Added a trailing unique-line density guard to `line-shingle-3` in `src/loop-detection-engine.ts` so normal file generation passes when the unique-line ratio across the last 40 non-trivial lines exceeds `0.55`.
 - Tracked fenced code block open/close state during paragraph splitting so code blocks are excluded from paragraph repetition checks.
 - Tightened `paragraph-anchor-cycle` to fire only when token Jaccard similarity between matching paragraphs is at least `0.60` and the matched anchor falls within the last 2 paragraphs.
-- Ensured `recoverable-post-turn` detections enter the recovery flow even when a run completes normally with `includePostTurnLoops` enabled (`src/loop-recovery-runtime.ts`).
+- Restricted post-turn reasoning stagnation detection to fire only when `stopReason === "toolUse"`, blocking and aborting the targeted tool call, marking the target message as interrupted, and excluding its thinking from context to prevent unnecessary auto-resume after final answers (`src/loop-recovery-runtime.ts`).
+- Treated post-recovery `progressed` status as `false` or undetermined when a resumed turn ends with an error stop, user abort, new user input, or session switch so unrelated task successes cannot mark it as `true`.
 
 ## [0.4.0] - 2026-12-21
 

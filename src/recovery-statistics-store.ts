@@ -285,16 +285,30 @@ export function formatStatusReport(input: {
   const byEvent = new Map<string, number>();
   let resumedCount = 0;
   let progressedCount = 0;
+  let progressedMeasuredCount = 0;
   let suspendedCount = 0;
   let fallbackCount = 0;
   for (const record of input.records) {
     byEvent.set(record.loopEvent, (byEvent.get(record.loopEvent) ?? 0) + 1);
-    if (record.outcome === "resumed") resumedCount += 1;
-    if (record.outcome === "resumed" && record.progressed === true) progressedCount += 1;
+    if (record.outcome === "resumed") {
+      resumedCount += 1;
+      if (record.progressed !== null) {
+        progressedMeasuredCount += 1;
+        if (record.progressed) progressedCount += 1;
+      }
+    }
     if (record.outcome === "suspended") suspendedCount += 1;
     if (record.fallbackUsed) fallbackCount += 1;
   }
-  const effectiveRate = resumedCount === 0 ? 0 : Math.round((progressedCount / resumedCount) * 100);
+  const effectiveRate =
+    progressedMeasuredCount === 0
+      ? 0
+      : Math.round((progressedCount / progressedMeasuredCount) * 100);
+  const unknownProgressCount = resumedCount - progressedMeasuredCount;
+  const progressLine =
+    unknownProgressCount > 0
+      ? `Recovery progress: ${progressedCount}/${progressedMeasuredCount} (${effectiveRate}%), unknown ${unknownProgressCount}`
+      : `Recovery progress: ${progressedCount}/${progressedMeasuredCount} (${effectiveRate}%)`;
 
   const eventLines =
     byEvent.size === 0
@@ -311,7 +325,7 @@ export function formatStatusReport(input: {
     `Detection counts (${input.records.length} total):`,
     ...eventLines,
     `Recovery: resumed ${resumedCount}, suspended ${suspendedCount}, fallbacks ${fallbackCount}`,
-    `Recovery progress: ${progressedCount}/${resumedCount} (${effectiveRate}%)`,
+    progressLine,
     `Context buckets: <50% ${buckets.low}, 50-74% ${buckets.medium}, >=75% ${buckets.high}, unknown ${buckets.unknown}`,
   ].join("\n");
 }

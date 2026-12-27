@@ -210,7 +210,9 @@ export function classifyToolProgress(input: {
   if (toolKey === "write") {
     const filePath = normalizeStringArg(args, "path");
     const sig = hashShortText(normalizeStringArg(args, "content"));
-    const prev = snapshot.writeSignaturesByPath[filePath] ?? [];
+    const prev = Object.hasOwn(snapshot.writeSignaturesByPath, filePath)
+      ? (snapshot.writeSignaturesByPath[filePath] ?? [])
+      : [];
     const nextReads =
       filePath.length > 0
         ? snapshot.readSignatures.filter((item) => !item.startsWith(`${filePath}#`))
@@ -235,7 +237,9 @@ export function classifyToolProgress(input: {
   if (toolKey === "edit") {
     const editedPath = normalizeStringArg(args, "path");
     const sig = hashShortText(JSON.stringify(args));
-    const prev = snapshot.editSignaturesByPath[editedPath] ?? [];
+    const prev = Object.hasOwn(snapshot.editSignaturesByPath, editedPath)
+      ? (snapshot.editSignaturesByPath[editedPath] ?? [])
+      : [];
     const nextReads =
       editedPath.length > 0
         ? snapshot.readSignatures.filter((item) => !item.startsWith(`${editedPath}#`))

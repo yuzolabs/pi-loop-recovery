@@ -261,6 +261,28 @@ describe("Recovery Ladder and progress budgets", () => {
     expect(reset.windowAttemptTimestampsMs).toHaveLength(4);
   });
 
+  it.each([
+    ["write", "constructor"],
+    ["write", "__proto__"],
+    ["write", "toString"],
+    ["edit", "constructor"],
+    ["edit", "__proto__"],
+    ["edit", "toString"],
+  ])("tracks %s progress for the file named %s", (toolName, path) => {
+    const input = {
+      toolName,
+      args:
+        toolName === "write"
+          ? { path, content: "after" }
+          : { path, edits: [{ oldText: "before", newText: "after" }] },
+      resultText: "updated",
+      isError: false,
+    };
+    const first = classifyToolProgress({ ...input, snapshot: createEmptyProgressTracker() });
+    expect(first.progress).toBe("strong");
+    expect(classifyToolProgress({ ...input, snapshot: first.nextSnapshot }).progress).toBe("none");
+  });
+
   it("classifies bash verification commands, edit cycles, and extension tools by signature", () => {
     let snapshot = createEmptyProgressTracker();
 

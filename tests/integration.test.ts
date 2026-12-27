@@ -46,6 +46,33 @@ function createMockTool(
 }
 
 describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
+  it.each(["text", "thinking"])("drops the final-chunk %s loop on resume", async (type) => {
+    const cleanPrefix = "Initial check finished.";
+    const repeatedSentence = "Repeat this synthetic sentence verbatim.";
+    const repeated = `${repeatedSentence} `.repeat(14);
+    harness = await createPiSessionHarness({
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber > 1) return { kind: "text", text: "Recovered." };
+        return type === "text"
+          ? { kind: "text", text: `${cleanPrefix}\n${repeated}`, delayMs: 0 }
+          : { kind: "text", text: "", thinking: repeated, delayMs: 0 };
+      },
+    });
+
+    await harness.session.prompt("Check the configuration");
+    await harness.waitForSettledIdle();
+
+    expect(harness.providerRequests).toHaveLength(2);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(secondWire).not.toContain(repeatedSentence);
+    expect(secondWire).toContain("Continue the unfinished task from the last completed action.");
+    if (type === "text") expect(secondWire).toContain(cleanPrefix);
+  });
+
   it("T01: recovers automatically from Thinking Loop and strips tainted thinking", async () => {
     harness = await createPiSessionHarness({
       extensionFactories: [

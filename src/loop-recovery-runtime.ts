@@ -566,7 +566,7 @@ export function registerLoopRecoveryExtension(
     );
   };
 
-  const ingestDetection = (detection: DetectedLoopEvent) => {
+  const ingestDetection = (detection: DetectedLoopEvent, abortedAssistantTimestamp?: number) => {
     const currentSessionId = latestContext?.sessionManager.getSessionId();
     if (currentSessionId !== undefined && detection.sessionId !== currentSessionId) return;
 
@@ -607,7 +607,7 @@ export function registerLoopRecoveryExtension(
     machineState = {
       kind: "detected",
       detection,
-      abortedAssistantTimestamp: lastAbortedAssistantTimestamp,
+      abortedAssistantTimestamp,
       detectedAtMs: nowMs(),
     };
     setStatus(latestContext, `Loop detected (${detection.kind}) · Preparing recovery`);
@@ -928,7 +928,6 @@ export function registerLoopRecoveryExtension(
       userCancelled = false;
       fallbackUnavailableInTask = false;
       inFlightToolCalls.clear();
-      blockedToolCallIds.clear();
       toolCallMeta.clear();
       lastCompletedAction = null;
       suspendedReason = null;
@@ -956,6 +955,7 @@ export function registerLoopRecoveryExtension(
   pi.on("turn_start", (event, ctx) => {
     latestContext = ctx;
     currentTurnIndex = event.turnIndex;
+    blockedToolCallIds.clear();
     currentTurnHasStrongProgress = false;
     lastAbortedAssistantTimestamp = undefined;
     detector.resetStream();
@@ -993,7 +993,7 @@ export function registerLoopRecoveryExtension(
     }
 
     const detection = buildDetectedEvent(ctx, hit);
-    ingestDetection(detection);
+    ingestDetection(detection, event.message.timestamp);
     ctx.abort();
   });
 
@@ -1098,36 +1098,37 @@ export function registerLoopRecoveryExtension(
     latestContext = ctx;
     if (event.message.role !== "assistant") return;
 
-    if (
-      event.message.stopReason === "error" ||
-      event.message.stopReason === "aborted" ||
-      event.message.stopReason === "length"
-    ) {
+    const { stopReason, timestamp } = event.message;
+    const finishedAfterStreamAbort =
+      (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") &&
+      machineState.kind === "detected" &&
+      machineState.abortedAssistantTimestamp === timestamp;
+    const aborted = stopReason === "aborted" || finishedAfterStreamAbort;
+    if (stopReason === "error" || aborted || stopReason === "length") {
       markPendingResumedProgress(ctx, false);
     }
 
-    if (event.message.stopReason === "error") {
+    if (stopReason === "error") {
       if (machineState.kind === "detected" || machineState.kind === "waiting") {
         cancelPendingRecovery(ctx, "cancelled", false);
       }
       return;
     }
 
-    if (event.message.stopReason === "aborted") {
-      lastAbortedAssistantTimestamp = event.message.timestamp;
+    if (aborted) {
+      lastAbortedAssistantTimestamp = timestamp;
       if (machineState.kind === "detected") {
         const prefix =
           machineState.detection.kind === "output_repeat" ||
           machineState.detection.kind === "output_cycle"
             ? machineState.detection.cleanPrefixLength
             : null;
-        recordAbortedAssistantExclusion(event.message.timestamp, prefix);
-        machineState = {
-          ...machineState,
-          abortedAssistantTimestamp: event.message.timestamp,
-        };
+        recordAbortedAssistantExclusion(timestamp, prefix);
+        machineState = { ...machineState, abortedAssistantTimestamp: timestamp };
       }
-      return;
+      return finishedAfterStreamAbort
+        ? { message: { ...event.message, stopReason: "aborted" } }
+        : undefined;
     }
 
     const cfg = getEffectiveConfig(ctx);

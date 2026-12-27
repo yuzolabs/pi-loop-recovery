@@ -636,3 +636,39 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(secondWire).not.toContain(LOOP_RECOVERY_TRUNCATION_MARKER);
   });
 });
+
+describe("pi-loop-recovery session tree navigation", () => {
+  it.each([
+    { command: "disable", enabled: true, expectedRequests: 2 },
+    { command: "enable", enabled: false, expectedRequests: 1 },
+  ])(
+    "does not carry /loop-recovery $command to a new branch",
+    async ({ command, enabled, expectedRequests }) => {
+      harness = await createPiSessionHarness({
+        extensionFactories: [
+          (pi) =>
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: { enabled, recovery: { delayMs: 0 } },
+            }),
+        ],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber === 2 ? { kind: "thinking-loop" } : { kind: "text", text: "Done." },
+      });
+
+      await harness.session.prompt("Create a branch point");
+      await harness.waitForSettledIdle();
+      const branchPoint = harness.session.sessionManager.getLeafId();
+      if (branchPoint === null) throw new Error("Missing branch point");
+      const requestsBeforeNavigation = harness.providerRequests.length;
+
+      await harness.session.prompt(`/loop-recovery ${command}`);
+      expect(await harness.session.navigateTree(branchPoint)).toMatchObject({ cancelled: false });
+      await harness.session.prompt("Run on a different branch");
+      await harness.waitForSettledIdle();
+
+      expect(harness.providerRequests.slice(requestsBeforeNavigation)).toHaveLength(
+        expectedRequests,
+      );
+    },
+  );
+});

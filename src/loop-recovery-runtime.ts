@@ -413,6 +413,7 @@ export function registerLoopRecoveryExtension(
   };
 
   const restoreFromSessionBranch = (ctx: ExtensionContext) => {
+    sessionOverrides = options.configOverrides ?? {};
     exclusionState = createEmptyExclusionState();
     budget = createInitialRetryBudget();
     handledDetectionKeys = new Set();
@@ -492,6 +493,9 @@ export function registerLoopRecoveryExtension(
       enabledExplicit = false;
       machineState = { kind: "idle" };
     }
+
+    const cfg = getEffectiveConfig(ctx);
+    setStatus(ctx, cfg.enabled ? "loop-recovery: ready" : "loop-recovery: off");
   };
 
   const detachTerminalListener = () => {
@@ -823,7 +827,6 @@ export function registerLoopRecoveryExtension(
       cwd: ctx.cwd,
       projectTrusted: ctx.isProjectTrusted(),
     });
-    sessionOverrides = options.configOverrides ?? {};
     restoreFromSessionBranch(ctx);
 
     if (ctx.mode === "tui" && ctx.hasUI) {
@@ -834,9 +837,6 @@ export function registerLoopRecoveryExtension(
         return undefined;
       });
     }
-
-    const cfg = getEffectiveConfig(ctx);
-    setStatus(ctx, cfg.enabled ? "loop-recovery: ready" : "loop-recovery: off");
   });
 
   pi.on("session_before_switch", (_event, ctx) => {

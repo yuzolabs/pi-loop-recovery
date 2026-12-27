@@ -52,6 +52,51 @@ describe("sanitizeLoopContextMessages", () => {
     expect(result.messages).toBe(messages);
   });
 
+  it.each(["text", "thinking"] as const)(
+    "preserves a truncation marker quoted inside %s",
+    (type) => {
+      const quoted = `The marker \`${LOOP_RECOVERY_TRUNCATION_MARKER}\` indicates truncation.`;
+      const assistant = makeAssistant({
+        content: [type === "text" ? { type, text: quoted } : { type, thinking: quoted }],
+        timestamp: 3,
+      });
+      const messages: AgentMessage[] = [assistant];
+
+      const result = sanitizeLoopContextMessages({
+        messages,
+        exclusionState: createEmptyExclusionState(),
+        config: DEFAULT_LOOP_RECOVERY_CONFIG,
+        activeAttemptId: null,
+      });
+
+      expect(result).toEqual({ changed: false, excludedCount: 0, messages });
+      expect(result.messages).toBe(messages);
+    },
+  );
+
+  it("strips only the terminal marker when the same text block quotes it earlier", () => {
+    const quoted = `The marker \`${LOOP_RECOVERY_TRUNCATION_MARKER}\` indicates truncation.`;
+    const thinking = { type: "thinking", thinking: quoted } as const;
+    const assistant = makeAssistant({
+      content: [
+        thinking,
+        { type: "text", text: `${quoted}\n\n${LOOP_RECOVERY_TRUNCATION_MARKER} \n` },
+      ],
+      timestamp: 4,
+    });
+
+    const result = sanitizeLoopContextMessages({
+      messages: [assistant],
+      exclusionState: createEmptyExclusionState(),
+      config: DEFAULT_LOOP_RECOVERY_CONFIG,
+      activeAttemptId: null,
+    });
+
+    expect(result.messages).toEqual([
+      { ...assistant, content: [thinking, { type: "text", text: quoted }] },
+    ]);
+  });
+
   it("preserves clean text prefix via outputPrefixLengths and strips truncation marker", () => {
     const assistant = makeAssistant({
       content: [

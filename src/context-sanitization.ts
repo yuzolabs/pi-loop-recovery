@@ -22,6 +22,13 @@ function extractAttemptId(details: unknown): string | null {
   return typeof candidate === "string" ? candidate : null;
 }
 
+function findTerminalMarker(text: string): number {
+  const trimmed = text.trimEnd();
+  return trimmed.endsWith(LOOP_RECOVERY_TRUNCATION_MARKER)
+    ? trimmed.length - LOOP_RECOVERY_TRUNCATION_MARKER.length
+    : -1;
+}
+
 function sanitizeAssistantMessage(
   message: AssistantMessage,
   isTimestampExcluded: boolean,
@@ -35,8 +42,8 @@ function sanitizeAssistantMessage(
 } {
   const hasMarker = message.content.some(
     (block) =>
-      (block.type === "thinking" && block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER)) ||
-      (block.type === "text" && block.text.includes(LOOP_RECOVERY_TRUNCATION_MARKER)),
+      (block.type === "thinking" && findTerminalMarker(block.thinking) !== -1) ||
+      (block.type === "text" && findTerminalMarker(block.text) !== -1),
   );
   const isInterruptedStop = message.stopReason === "aborted" || message.stopReason === "length";
   const isTainted = (isTimestampExcluded && isInterruptedStop) || hasMarker;
@@ -62,7 +69,7 @@ function sanitizeAssistantMessage(
     if (block === undefined) continue;
 
     if (block.type === "thinking") {
-      const hasThinkingMarker = block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER);
+      const hasThinkingMarker = findTerminalMarker(block.thinking) !== -1;
       const isTrailingAfterCompletedTool =
         lastCompletedToolIndex !== -1 && i > lastCompletedToolIndex;
       const shouldDropThinking =
@@ -79,7 +86,7 @@ function sanitizeAssistantMessage(
     }
 
     if (block.type === "text") {
-      const markerIdx = block.text.indexOf(LOOP_RECOVERY_TRUNCATION_MARKER);
+      const markerIdx = findTerminalMarker(block.text);
       if (cleanOutputPrefixLength !== undefined && cleanOutputPrefixLength < block.text.length) {
         modified = true;
         const cleanPrefix = block.text.slice(0, cleanOutputPrefixLength).trimEnd();

@@ -222,4 +222,74 @@ describe("sanitizeLoopContextMessages", () => {
     expect(result.changed).toBe(true);
     expect(result.messages).toHaveLength(0);
   });
+
+  it.each([
+    { order: "before", outcome: "success", stopReason: "length" },
+    { order: "before", outcome: "error", stopReason: "length" },
+    { order: "after", outcome: "success", stopReason: "length" },
+    { order: "after", outcome: "error", stopReason: "length" },
+    { order: "before", outcome: "success", stopReason: "aborted" },
+  ] as const)(
+    "keeps the $outcome result when an interrupted call reused its ID $order it ($stopReason)",
+    ({ order, outcome, stopReason }) => {
+      const interruptedFirst = order === "before";
+      const executed = makeAssistant({
+        content: [
+          {
+            type: "toolCall",
+            id: "reused-write",
+            name: "write",
+            arguments: { path: "completed.ts", content: "complete" },
+          },
+        ],
+        stopReason: "toolUse",
+        timestamp: interruptedFirst ? 42 : 40,
+      });
+      const executedResult: ToolResultMessage = {
+        role: "toolResult",
+        toolCallId: "reused-write",
+        toolName: "write",
+        content: [{ type: "text", text: `Executed with ${outcome}` }],
+        isError: outcome === "error",
+        timestamp: executed.timestamp + 1,
+      };
+      const interrupted = makeAssistant({
+        content: [
+          {
+            type: "toolCall",
+            id: "reused-write",
+            name: "write",
+            arguments: { path: "truncated.ts", content: "partial" },
+          },
+        ],
+        stopReason,
+        timestamp: interruptedFirst ? 40 : 42,
+      });
+      const skipped: AgentMessage[] = [interrupted];
+      if (stopReason === "length") {
+        skipped.push({
+          ...executedResult,
+          content: [{ type: "text", text: "Truncated before execution" }],
+          isError: true,
+          timestamp: interrupted.timestamp + 1,
+        });
+      }
+
+      const result = sanitizeLoopContextMessages({
+        messages: interruptedFirst
+          ? [...skipped, executed, executedResult]
+          : [executed, executedResult, ...skipped],
+        exclusionState: {
+          excludedAssistantTimestamps: [interrupted.timestamp],
+          excludedRecoveryAttemptIds: [],
+        },
+        config: DEFAULT_LOOP_RECOVERY_CONFIG,
+        activeAttemptId: null,
+      });
+
+      expect(result.messages).toEqual([executed, executedResult]);
+      expect(result.changed).toBe(true);
+      expect(result.excludedCount).toBe(skipped.length);
+    },
+  );
 });

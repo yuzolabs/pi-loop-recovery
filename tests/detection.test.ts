@@ -399,6 +399,29 @@ describe("Standalone loop detection engine", () => {
     expect(dupHunkHit?.kind).toBe("tool_argument_loop");
   });
 
+  it.each([8, 12])("blocks the write at the configured same-path limit of %i", (limit) => {
+    const engine = createLoopDetectionEngine();
+    const inspectWrite = (content: string) =>
+      engine.inspectPreToolCall({
+        toolName: "write",
+        args: { path: "src/churn.ts", content },
+        maxWriteSamePathConsecutive: limit,
+        maxSameFileReads: 8,
+      });
+
+    for (let step = 1; step < limit; step += 1) {
+      const content = `export const step = ${step};\n`;
+      expect(inspectWrite(content)).toEqual({ block: false });
+      engine.recordCompletedToolCall("write", { path: "src/churn.ts", content });
+    }
+
+    expect(inspectWrite(`export const step = ${limit};\n`)).toMatchObject({
+      block: true,
+      kind: "write_churn_loop",
+      summary: "consecutive-write-limit",
+    });
+  });
+
   it("ignores structured Markdown PR summaries and tables while catching DSML anchor loops", () => {
     const prSummaries = [
       "### `/workspace/packages/example-app.worktrees/feat-package-install-check` (PR 02)\n- `a1b2c3d` feat(integrity): refuse startup on untrusted binary checksum",

@@ -864,7 +864,10 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
   let toolHistory: string[] = [];
   let consecutiveBlockedSequenceCount = 0;
   let readsByPath = new Map<string, number>();
-  let unverifiedWritesByPath = new Map<string, { hashes: string[]; lineSets: Set<string>[] }>();
+  let unverifiedWritesByPath = new Map<
+    string,
+    { count: number; hash: string; lineSet: Set<string> }
+  >();
   let recentThinkingTokenSets: Set<string>[] = [];
   let consecutiveLoops = 0;
 
@@ -1132,15 +1135,15 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
         if (targetPath !== null) {
           const contentHash = hashFnv1a(content);
           const lineSet = buildLineSet(content);
-          const state = unverifiedWritesByPath.get(targetPath) ?? { hashes: [], lineSets: [] };
-          const prevHash = state.hashes.at(-1);
-          const prevLines = state.lineSets.at(-1);
+          const previous = unverifiedWritesByPath.get(targetPath);
+          const prevHash = previous?.hash;
+          const prevLines = previous?.lineSet;
           const similarRewrite =
             prevLines !== undefined &&
             lineSet.size >= 8 &&
             prevLines.size >= 8 &&
             tokenJaccard(prevLines, lineSet) >= 0.9;
-          const exceededCount = state.hashes.length + 1 >= input.maxWriteSamePathConsecutive;
+          const exceededCount = (previous?.count ?? 0) + 1 >= input.maxWriteSamePathConsecutive;
           if (prevHash === contentHash || exceededCount || similarRewrite) {
             return {
               block: true,
@@ -1207,12 +1210,11 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
       } else if (toolKey === "write" && targetPath !== null) {
         readsByPath.delete(targetPath);
         const content = typeof args["content"] === "string" ? args["content"] : "";
-        const entry = unverifiedWritesByPath.get(targetPath) ?? { hashes: [], lineSets: [] };
-        entry.hashes.push(hashFnv1a(content));
-        entry.lineSets.push(buildLineSet(content));
-        if (entry.hashes.length > 6) entry.hashes.shift();
-        if (entry.lineSets.length > 6) entry.lineSets.shift();
-        unverifiedWritesByPath.set(targetPath, entry);
+        unverifiedWritesByPath.set(targetPath, {
+          count: (unverifiedWritesByPath.get(targetPath)?.count ?? 0) + 1,
+          hash: hashFnv1a(content),
+          lineSet: buildLineSet(content),
+        });
       } else if (toolKey === "edit" && targetPath !== null) {
         readsByPath.delete(targetPath);
       } else if (toolKey === "bash" || toolKey === "powershell") {

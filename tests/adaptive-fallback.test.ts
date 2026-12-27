@@ -240,6 +240,46 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
     expect(harness.providerRequests.map((req) => req.modelId)).toEqual(expectedModels);
   });
 
+  it.each([
+    { maxAttemptsPerTask: 1, maxAttemptsPerMinute: 2, allowFallback: false },
+    { maxAttemptsPerTask: 2, maxAttemptsPerMinute: 1, allowFallback: false },
+    { maxAttemptsPerTask: 2, maxAttemptsPerMinute: 2, allowFallback: true },
+  ])(
+    "respects task=$maxAttemptsPerTask and minute=$maxAttemptsPerMinute limits at the consecutive limit",
+    async ({ maxAttemptsPerTask, maxAttemptsPerMinute, allowFallback }) => {
+      harness = await createPiSessionHarness({
+        models: [DEFAULT_MOCK_MODEL, FALLBACK_MOCK_MODEL],
+        extensionFactories: [
+          (pi) =>
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: {
+                recovery: {
+                  delayMs: 0,
+                  maxConsecutiveAttempts: 1,
+                  maxAttemptsPerTask,
+                  maxAttemptsPerMinute,
+                },
+                fallback: {
+                  enabled: true,
+                  provider: FALLBACK_MOCK_MODEL.provider,
+                  modelId: FALLBACK_MOCK_MODEL.id,
+                },
+              },
+            }),
+        ],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber <= 2 ? { kind: "thinking-loop" } : { kind: "text", text: "Done." },
+      });
+
+      await harness.session.prompt("Retry within budget");
+      await harness.waitForSettledIdle();
+
+      const expected = [DEFAULT_MOCK_MODEL.id, DEFAULT_MOCK_MODEL.id];
+      if (allowFallback) expected.push(FALLBACK_MOCK_MODEL.id);
+      expect(harness.providerRequests.map((request) => request.modelId)).toEqual(expected);
+    },
+  );
+
   it("refuses fallback targets outside scopedModels and allows targets inside scopedModels", async () => {
     const blocked = createMockRuntime({
       scopedModels: [

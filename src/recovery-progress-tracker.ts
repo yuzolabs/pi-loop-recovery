@@ -384,14 +384,14 @@ export function checkRetryBudgetLimit(input: {
   nowMs: number;
 }): string | null {
   const activeWindow = pruneWindowTimestamps(input.budget.windowAttemptTimestampsMs, input.nowMs);
-  if (input.budget.consecutiveAttempts >= input.limits.maxConsecutiveAttempts) {
-    return `Reached maxConsecutiveAttempts (${input.limits.maxConsecutiveAttempts}).`;
-  }
   if (input.budget.taskAttempts >= input.limits.maxAttemptsPerTask) {
     return `Reached maxAttemptsPerTask (${input.limits.maxAttemptsPerTask}).`;
   }
   if (activeWindow.length >= input.limits.maxAttemptsPerMinute) {
     return `Reached maxAttemptsPerMinute (${input.limits.maxAttemptsPerMinute}).`;
+  }
+  if (input.budget.consecutiveAttempts >= input.limits.maxConsecutiveAttempts) {
+    return `Reached maxConsecutiveAttempts (${input.limits.maxConsecutiveAttempts}).`;
   }
   return null;
 }

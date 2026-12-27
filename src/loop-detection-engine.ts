@@ -7,6 +7,7 @@ import {
   type ModelDescriptor,
   toSessionId,
 } from "./recovery-domain.ts";
+import { classifyShellCommand } from "./recovery-progress-tracker.ts";
 
 export const LOOP_RECOVERY_DETECTION_CHANNEL = "loop-recovery:detect";
 
@@ -1217,7 +1218,10 @@ export function createLoopDetectionEngine(): LoopDetectionEngine {
         });
       } else if (toolKey === "edit" && targetPath !== null) {
         readsByPath.delete(targetPath);
-      } else if (toolKey === "bash" || toolKey === "powershell") {
+      } else if (
+        (toolKey === "bash" || toolKey === "powershell") &&
+        classifyShellCommand(args["command"]) === "verification"
+      ) {
         unverifiedWritesByPath.clear();
       }
     },

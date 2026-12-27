@@ -22,7 +22,6 @@ const READ_ONLY_COMMANDS = new Set([
   "file",
   "which",
   "where",
-  "env",
   "printenv",
   "date",
   "whoami",
@@ -147,30 +146,38 @@ function isReadOnlyGitCommand(tokens: readonly string[]): boolean {
     break;
   }
   const subcommand = (tokens[index] ?? "").toLowerCase();
+  if (subcommand === "diff" && tokens.includes("--check", index + 1)) return false;
   return READ_ONLY_GIT_SUBCOMMANDS.has(subcommand);
 }
 
 function isReadOnlySegment(segment: string): boolean {
   const trimmed = segment.trim();
   if (trimmed.length === 0 || trimmed.includes("&")) return false;
-  const tokens = trimmed.split(/\s+/);
+  const words = trimmed.split(/\s+/);
+  let index = words[0]?.toLowerCase() === "env" ? 1 : 0;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] ?? "")) index += 1;
+  const tokens = words.slice(index);
+  if (tokens.length === 0) return true;
   const head = (tokens[0] ?? "").toLowerCase();
   if (head === "git") return isReadOnlyGitCommand(tokens);
+  if (head === "sed") {
+    return tokens[1] === "-n" && /^['"]?\d+(?:,\d+)?p['"]?$/.test(tokens[2] ?? "");
+  }
   return READ_ONLY_COMMANDS.has(head);
 }
 
-function isSingleReadOnlyCommand(command: string): boolean {
-  const trimmed = command.trim();
-  if (trimmed.length === 0) return false;
+export function classifyShellCommand(command: unknown): "empty" | "read-only" | "verification" {
+  const trimmed = typeof command === "string" ? command.trim() : "";
+  if (trimmed.length === 0) return "empty";
+  const normalized = trimmed.replace(/[ \t][12]?>[ \t]*\/dev\/null(?=\s|$|[;|&])/g, "");
   for (const token of DISALLOWED_READONLY_TOKENS) {
-    if (trimmed.includes(token)) return false;
+    if (normalized.includes(token)) return "verification";
   }
-  const segments = trimmed
+  const segments = normalized
     .split(SHELL_SEGMENT_PATTERN)
     .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0);
-  if (segments.length === 0) return false;
-  return segments.every((segment) => isReadOnlySegment(segment));
+  return segments.length > 0 && segments.every(isReadOnlySegment) ? "read-only" : "verification";
 }
 
 function classifyExtensionTool(toolKey: string): "search" | "action" | null {
@@ -296,12 +303,12 @@ export function classifyToolProgress(input: {
   }
 
   if (toolKey === "bash" || toolKey === "powershell") {
-    const command = normalizeStringArg(args, "command");
-    if (command.trim().length === 0) {
+    const commandKind = classifyShellCommand(args["command"]);
+    if (commandKind === "empty") {
       return { progress: "none", nextSnapshot: snapshot };
     }
-    const sig = buildCommandSignature(command, resultText);
-    if (isSingleReadOnlyCommand(command)) {
+    const sig = buildCommandSignature(normalizeStringArg(args, "command"), resultText);
+    if (commandKind === "read-only") {
       if (snapshot.readOnlyCommandSignatures.includes(sig)) {
         return { progress: "none", nextSnapshot: snapshot };
       }

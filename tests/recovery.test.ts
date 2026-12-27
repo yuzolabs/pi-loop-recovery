@@ -456,6 +456,17 @@ describe("Recovery Ladder and progress budgets", () => {
     expect(mcpAct.progress).toBe("strong");
   });
 
+  it("does not count a null shell command as verification", () => {
+    const result = classifyToolProgress({
+      toolName: "bash",
+      args: { command: null },
+      resultText: "",
+      isError: false,
+      snapshot: createEmptyProgressTracker(),
+    });
+    expect(result.progress).toBe("none");
+  });
+
   it("treats empty and compound read-only bash commands as non-strong progress", () => {
     let snapshot = createEmptyProgressTracker();
 

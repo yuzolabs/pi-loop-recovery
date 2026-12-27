@@ -523,6 +523,51 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.notifications.at(-1)?.message).toContain("No detection or recovery records");
   });
 
+  it.each([
+    { detected: false, aborted: true, release: "reset" },
+    { detected: false, aborted: false, release: "new task" },
+    { detected: true, aborted: false, release: "reset" },
+    { detected: true, aborted: true, release: "new task" },
+  ])(
+    "keeps an interrupted tool locked until $release (detected=$detected, aborted=$aborted)",
+    async ({ detected, aborted, release }) => {
+      const rig = createRuntimeRig({ configOverrides: { logging: { enabled: false } } });
+      await rig.emit("session_start");
+      await rig.emit("tool_execution_start", { toolName: "edit", toolCallId: "edit-1" });
+      if (detected) rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
+      await rig.emit("tool_execution_end", {
+        toolName: "edit",
+        toolCallId: "edit-1",
+        isError: true,
+        result: { content: [{ type: "text", text: "Operation aborted" }] },
+      });
+      await rig.emit("agent_settled", { aborted });
+
+      const reopened = createRuntimeRig({ initialEntries: rig.entries });
+      await reopened.emit("session_start");
+      await reopened.runCommand("retry");
+      expect(reopened.sendMessage).not.toHaveBeenCalled();
+      expect(reopened.notifications.at(-1)?.message).toContain("/loop-recovery reset");
+
+      if (release === "reset") {
+        await reopened.runCommand("reset");
+      } else {
+        await reopened.emit("before_agent_start", { messageType: "user" });
+        await reopened.emit("message_end", {
+          message: {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: "Done" }],
+          },
+        });
+        await reopened.emit("agent_settled", { aborted: false });
+      }
+      await reopened.emit("session_start");
+      await reopened.runCommand("retry");
+      expect(reopened.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("resets userCancelled on /loop-recovery retry and blocks retry while busy", async () => {
     const rig = createRuntimeRig({
       mode: "tui",

@@ -452,6 +452,44 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(outcomes).toContain("skipped-uncertain-tool");
   });
 
+  it.each([
+    { uncertain: true, newTask: false, sends: 0 },
+    { uncertain: true, newTask: true, sends: 1 },
+    { uncertain: false, newTask: false, sends: 1 },
+  ])(
+    "restores legacy retry locks with uncertain=$uncertain and newTask=$newTask",
+    async ({ uncertain, newTask, sends }) => {
+      const sessionManager = SessionManager.inMemory();
+      sessionManager.appendCustomEntry("loop-recovery:state", {
+        version: 1,
+        enabled: true,
+        exclusionState: { excludedAssistantTimestamps: [], excludedRecoveryAttemptIds: [] },
+        budget: { consecutiveAttempts: 3, taskAttempts: 3, windowAttemptTimestampsMs: [] },
+        handledDetectionKeys: [],
+        suspendedReason: uncertain
+          ? "Uncertain tool execution outcome detected; refusing unsafe auto-resume."
+          : "Reached maxConsecutiveAttempts (3).",
+        lastCompletedAction: null,
+      });
+      if (newTask) {
+        sessionManager.appendMessage({
+          role: "user",
+          content: "Another task",
+          timestamp: Date.now(),
+        });
+      }
+      harness = await createPiSessionHarness({
+        sessionManager,
+        extensionFactories: [(pi) => registerLoopRecoveryExtension(pi)],
+        scriptedTurns: () => ({ kind: "text", text: "Retried." }),
+      });
+
+      await harness.session.prompt("/loop-recovery retry");
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests).toHaveLength(sends);
+    },
+  );
+
   it("T14: leaves context untouched and makes zero extra LLM calls on normal tasks", async () => {
     let contextHookElapsedMs = 0;
     harness = await createPiSessionHarness({

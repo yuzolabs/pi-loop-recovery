@@ -93,6 +93,10 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   const handledDetectionKeys = raw["handledDetectionKeys"];
   if (!isStringArray(handledDetectionKeys)) return null;
 
+  const suspendedReason =
+    typeof raw["suspendedReason"] === "string" ? raw["suspendedReason"] : null;
+  const hasUncertainSideEffects = raw["hasUncertainSideEffects"];
+
   const exclusionState: ContextExclusionState = {
     excludedAssistantTimestamps: [...excludedAssistantTimestamps],
     excludedRecoveryAttemptIds: [...excludedRecoveryAttemptIds],
@@ -113,7 +117,12 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
     exclusionState,
     budget,
     handledDetectionKeys: [...handledDetectionKeys],
-    suspendedReason: typeof raw["suspendedReason"] === "string" ? raw["suspendedReason"] : null,
+    suspendedReason,
+    hasUncertainSideEffects:
+      typeof hasUncertainSideEffects === "boolean"
+        ? hasUncertainSideEffects
+        : suspendedReason ===
+          "Uncertain tool execution outcome detected; refusing unsafe auto-resume.",
     lastCompletedAction:
       typeof raw["lastCompletedAction"] === "string" ? raw["lastCompletedAction"] : null,
   };

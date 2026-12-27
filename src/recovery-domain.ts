@@ -186,6 +186,7 @@ export interface LoopRecoveryStateEntryData {
   budget: RetryBudgetState;
   handledDetectionKeys: string[];
   suspendedReason: string | null;
+  hasUncertainSideEffects?: boolean;
   lastCompletedAction: string | null;
 }
 

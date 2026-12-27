@@ -251,6 +251,7 @@ export function registerLoopRecoveryExtension(
       },
       handledDetectionKeys: [...handledDetectionKeys],
       suspendedReason,
+      hasUncertainSideEffects,
       lastCompletedAction,
     };
     pi.appendEntry(LOOP_RECOVERY_STATE_ENTRY_TYPE, data);
@@ -423,6 +424,14 @@ export function registerLoopRecoveryExtension(
     let restoredState: LoopRecoveryStateEntryData | null = null;
     const progressUpdates: HistoryProgressUpdate[] = [];
     for (const entry of ctx.sessionManager.getBranch()) {
+      if (
+        entry.type === "message" &&
+        entry.message.role === "user" &&
+        restoredState?.hasUncertainSideEffects
+      ) {
+        restoredState.hasUncertainSideEffects = false;
+        restoredState.suspendedReason = null;
+      }
       if (entry.type !== "custom") continue;
       if (entry.customType === LOOP_RECOVERY_STATE_ENTRY_TYPE) {
         const parsed = parsePersistedRecoveryState(entry.data);
@@ -456,6 +465,7 @@ export function registerLoopRecoveryExtension(
       }
     }
 
+    hasUncertainSideEffects = restoredState?.hasUncertainSideEffects ?? false;
     if (restoredState !== null) {
       exclusionState = restoredState.exclusionState;
       budget = restoredState.budget;
@@ -801,7 +811,6 @@ export function registerLoopRecoveryExtension(
     lastExcludedMessageCount = 0;
     lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
-    hasUncertainSideEffects = false;
     activeUiPromptCount = 0;
     currentTurnHasStrongProgress = false;
     originalModel = undefined;
@@ -857,7 +866,6 @@ export function registerLoopRecoveryExtension(
     lastExcludedMessageCount = 0;
     lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
-    hasUncertainSideEffects = false;
     inFlightToolCalls.clear();
     blockedToolCallIds.clear();
     toolCallMeta.clear();
@@ -910,7 +918,6 @@ export function registerLoopRecoveryExtension(
       budget = resetTaskRetryBudget(budget, nowMs());
       progressSnapshot = createEmptyProgressTracker();
       userCancelled = false;
-      hasUncertainSideEffects = false;
       fallbackUnavailableInTask = false;
       inFlightToolCalls.clear();
       blockedToolCallIds.clear();
@@ -919,6 +926,10 @@ export function registerLoopRecoveryExtension(
       suspendedReason = null;
       activeAttemptId = null;
       lastRecoveryAttemptId = null;
+      if (hasUncertainSideEffects) {
+        hasUncertainSideEffects = false;
+        persistState(ctx);
+      }
     } else if (event.message.customType !== LOOP_RECOVERY_MESSAGE_TYPE) {
       if (machineState.kind === "waiting" || machineState.kind === "detected") {
         cancelPendingRecovery(ctx, "skipped-existing-resume", false);
@@ -1172,6 +1183,8 @@ export function registerLoopRecoveryExtension(
     if (event.aborted && inFlightToolCalls.size > 0) {
       hasUncertainSideEffects = true;
     }
+
+    if (hasUncertainSideEffects) persistState(ctx);
 
     if (machineState.kind !== "detected") {
       await restoreModelAndThinkingIfNeeded(ctx, event.aborted);

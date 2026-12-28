@@ -34,6 +34,7 @@ import {
   type RecoveryHistoryRecord,
   type RecoveryMachineState,
   type RetryBudgetState,
+  type TurnProgressKind,
   toSessionId,
 } from "./recovery-domain.ts";
 import {
@@ -255,6 +256,12 @@ export function registerLoopRecoveryExtension(
       lastCompletedAction,
     };
     pi.appendEntry(LOOP_RECOVERY_STATE_ENTRY_TYPE, data);
+  };
+
+  const applyBudgetProgress = (ctx: ExtensionContext, progress: TurnProgressKind) => {
+    const previousConsecutiveAttempts = budget.consecutiveAttempts;
+    budget = applyProgressToBudget(budget, progress);
+    if (budget.consecutiveAttempts !== previousConsecutiveAttempts) persistState(ctx);
   };
 
   const recordHistory = (
@@ -915,6 +922,7 @@ export function registerLoopRecoveryExtension(
       }
       markPendingResumedProgress(ctx, false);
       detector.resetTask();
+      const hadTaskAttempts = budget.taskAttempts > 0;
       budget = resetTaskRetryBudget(budget, nowMs());
       progressSnapshot = createEmptyProgressTracker();
       userCancelled = false;
@@ -926,7 +934,7 @@ export function registerLoopRecoveryExtension(
       suspendedReason = null;
       activeAttemptId = null;
       lastRecoveryAttemptId = null;
-      if (hasUncertainSideEffects) {
+      if (hasUncertainSideEffects || hadTaskAttempts) {
         hasUncertainSideEffects = false;
         persistState(ctx);
       }
@@ -1077,7 +1085,7 @@ export function registerLoopRecoveryExtension(
       snapshot: progressSnapshot,
     });
     progressSnapshot = classified.nextSnapshot;
-    budget = applyProgressToBudget(budget, classified.progress);
+    applyBudgetProgress(ctx, classified.progress);
 
     if (classified.progress === "strong") {
       currentTurnHasStrongProgress = true;
@@ -1153,7 +1161,7 @@ export function registerLoopRecoveryExtension(
       const hasToolCall = event.message.content.some((block) => block.type === "toolCall");
       if (!hasToolCall) {
         detector.resetConsecutiveLoopCount();
-        budget = applyProgressToBudget(budget, "candidate-complete");
+        applyBudgetProgress(ctx, "candidate-complete");
         currentTurnHasStrongProgress = true;
         markPendingResumedProgress(ctx, true);
       }

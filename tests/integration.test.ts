@@ -336,6 +336,105 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(thirdWire).not.toContain("configuration parser implementation");
   });
 
+  it.each([
+    { progress: "completion", taskLimit: 5, minuteLimit: 5, requests: 2 },
+    { progress: "edit", taskLimit: 5, minuteLimit: 5, requests: 2 },
+    { progress: "read", taskLimit: 5, minuteLimit: 5, requests: 1 },
+    { progress: "error", taskLimit: 5, minuteLimit: 5, requests: 1 },
+    { progress: "completion", taskLimit: 1, minuteLimit: 5, requests: 1 },
+    { progress: "edit", taskLimit: 5, minuteLimit: 1, requests: 1 },
+    { progress: "new task", taskLimit: 1, minuteLimit: 5, requests: 2 },
+    { progress: "new task", taskLimit: 1, minuteLimit: 1, requests: 1 },
+  ])(
+    "restores the retry budget after $progress (task limit $taskLimit, minute limit $minuteLimit)",
+    async ({ progress, taskLimit, minuteLimit, requests }) => {
+      const dir = createIsolatedTempDir("pi-lr-budget-reload-");
+      tempDirs.push(dir);
+      const sm = SessionManager.create(dir, dir);
+      const extension = (pi: ExtensionAPI) =>
+        registerLoopRecoveryExtension(pi, {
+          nowMs: () => 100_000,
+          configOverrides: {
+            logging: { enabled: false },
+            recovery: {
+              delayMs: 0,
+              maxConsecutiveAttempts: 1,
+              maxAttemptsPerTask: taskLimit,
+              maxAttemptsPerMinute: minuteLimit,
+            },
+          },
+        });
+      const customTools = [
+        createMockTool("edit", async () => ({
+          content: [{ type: "text", text: "Edited src/app.ts" }],
+          details: undefined,
+        })),
+        createMockTool("read", async () => ({
+          content: [{ type: "text", text: "Read src/app.ts" }],
+          details: undefined,
+        })),
+      ];
+      harness = await createPiSessionHarness({
+        cwd: dir,
+        sessionManager: sm,
+        extensionFactories: [extension],
+        customTools,
+        scriptedTurns: ({ callNumber }) => {
+          if (callNumber === 1) return { kind: "semantic-loop" };
+          if (progress === "completion" || (progress === "new task" && callNumber === 3)) {
+            return { kind: "text", text: "Finished." };
+          }
+          if (progress === "new task") return { kind: "output-loop" };
+          if (callNumber === 2 && (progress === "edit" || progress === "read")) {
+            return { kind: "tool-call", toolName: progress, args: { path: "src/app.ts" } };
+          }
+          return { kind: "error", errorMessage: "Provider stopped." };
+        },
+      });
+
+      await harness.session.prompt("Start the first task");
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests).toHaveLength(
+        progress === "edit" || progress === "read" ? 3 : 2,
+      );
+      if (progress === "new task") {
+        await harness.session.prompt("Start a different task");
+        await harness.waitForSettledIdle();
+        expect(harness.providerRequests).toHaveLength(3);
+      }
+      const sessionFile = sm.getSessionFile();
+      if (sessionFile === undefined) throw new Error("Expected a saved Pi session");
+      harness.dispose();
+
+      harness = await createPiSessionHarness({
+        cwd: dir,
+        sessionManager: SessionManager.open(sessionFile, dir),
+        extensionFactories: [extension],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "Recovered." },
+      });
+      await harness.session.sendCustomMessage(
+        { customType: "external-followup", content: "Continue the current task", display: false },
+        { triggerTurn: true },
+      );
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests).toHaveLength(requests);
+    },
+  );
+
+  it("does not append recovery state for ordinary replies when no budget was used", async () => {
+    harness = await createPiSessionHarness({
+      extensionFactories: [registerLoopRecoveryExtension],
+      scriptedTurns: () => ({ kind: "text", text: "Finished normally." }),
+    });
+
+    await harness.session.prompt("Run an ordinary task");
+    await harness.waitForSettledIdle();
+    expect(harness.session.sessionManager.getBranch()).not.toContainEqual(
+      expect.objectContaining({ type: "custom", customType: "loop-recovery:state" }),
+    );
+  });
+
   it("T12: does not reset consecutive retry budget on repeated identical file reads", async () => {
     const readTool = createMockTool("read", async () => ({
       content: [{ type: "text", text: "file content v1" }],

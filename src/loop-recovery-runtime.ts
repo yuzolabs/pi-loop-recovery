@@ -589,7 +589,7 @@ export function registerLoopRecoveryExtension(
   const canStillExecuteRecovery = (
     targetCtx: ExtensionContext,
     waiting: Extract<RecoveryMachineState, { kind: "waiting" }>,
-    allowModelChangeLeaf = false,
+    thinkingLevelBeforeSwitch?: ThinkingLevel,
   ):
     | { ok: true; cfg: EffectiveRecoveryConfig }
     | { ok: false; outcome?: RecoveryHistoryOutcome } => {
@@ -607,18 +607,40 @@ export function registerLoopRecoveryExtension(
     if (targetCtx.sessionManager.getSessionId() !== waiting.detection.sessionId) {
       return { ok: false, outcome: "skipped-session-changed" };
     }
-    const leafId = targetCtx.sessionManager.getLeafId();
-    const leafMatchesModelSwitch =
-      allowModelChangeLeaf &&
-      waiting.fallbackTarget !== undefined &&
-      targetCtx.sessionManager.getBranch().at(-1)?.type === "model_change" &&
-      targetCtx.model?.provider === waiting.fallbackTarget.provider &&
-      targetCtx.model?.id === waiting.fallbackTarget.modelId;
-    if (
-      (leafId !== waiting.settledLeafId && !leafMatchesModelSwitch) ||
-      runSequence !== waiting.runSequence ||
-      !targetCtx.isIdle()
-    ) {
+    const { sessionManager } = targetCtx;
+    if (thinkingLevelBeforeSwitch !== undefined) {
+      const target = waiting.fallbackTarget;
+      if (
+        target === undefined ||
+        targetCtx.model?.provider !== target.provider ||
+        targetCtx.model.id !== target.modelId
+      ) {
+        return { ok: false, outcome: "skipped-existing-resume" };
+      }
+      const entries = sessionManager.getEntries();
+      const last = entries.at(-1);
+      const thinkingLevel = pi.getThinkingLevel();
+      const thinkingChanged = thinkingLevel !== thinkingLevelBeforeSwitch;
+      const modelChange = entries.at(thinkingChanged ? -2 : -1);
+      const beforeSwitch = entries.at(thinkingChanged ? -3 : -2);
+      if (
+        last?.id !== sessionManager.getLeafId() ||
+        (beforeSwitch?.id ?? null) !== waiting.settledLeafId ||
+        modelChange?.type !== "model_change" ||
+        modelChange.parentId !== waiting.settledLeafId ||
+        modelChange.provider !== target.provider ||
+        modelChange.modelId !== target.modelId ||
+        (thinkingChanged &&
+          (last.type !== "thinking_level_change" ||
+            last.parentId !== modelChange.id ||
+            last.thinkingLevel !== thinkingLevel))
+      ) {
+        return { ok: false, outcome: "skipped-existing-resume" };
+      }
+    } else if (sessionManager.getLeafId() !== waiting.settledLeafId) {
+      return { ok: false, outcome: "skipped-existing-resume" };
+    }
+    if (runSequence !== waiting.runSequence || !targetCtx.isIdle()) {
       return { ok: false, outcome: "skipped-existing-resume" };
     }
     if (userCancelled) {
@@ -648,6 +670,7 @@ export function registerLoopRecoveryExtension(
 
     let fallbackUsed = false;
     if (waiting.fallbackTarget !== undefined) {
+      const previousThinkingLevel = pi.getThinkingLevel();
       if (isModelAllowedByScope(targetCtx, waiting.fallbackTarget)) {
         const targetModel = targetCtx.modelRegistry.find(
           waiting.fallbackTarget.provider,
@@ -690,7 +713,11 @@ export function registerLoopRecoveryExtension(
       }
 
       if (!fallbackUsed) fallbackUnavailableInTask = "switch-failed";
-      const postSwitchCheck = canStillExecuteRecovery(targetCtx, waiting, fallbackUsed);
+      const postSwitchCheck = canStillExecuteRecovery(
+        targetCtx,
+        waiting,
+        fallbackUsed ? previousThinkingLevel : undefined,
+      );
       if (!postSwitchCheck.ok) {
         if (fallbackUsed) await restoreOriginalModel(targetCtx);
         if (postSwitchCheck.outcome !== undefined) {

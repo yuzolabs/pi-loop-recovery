@@ -4,6 +4,7 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LOOP_RECOVERY_DETECTION_CHANNEL } from "../src/loop-detection-engine.ts";
@@ -70,8 +71,17 @@ function createMockRuntime(options: {
   const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const busListeners = new Map<string, Array<(payload: unknown) => void>>();
   const notifications: Array<{ message: string; level: string }> = [];
-  const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
-  const setModel = vi.fn(async () => true);
+  const sessionManager = SessionManager.inMemory();
+  let model = {
+    id: DEFAULT_MOCK_MODEL.id,
+    name: DEFAULT_MOCK_MODEL.name,
+    provider: DEFAULT_MOCK_MODEL.provider,
+  };
+  const setModel = vi.fn(async (next: typeof model) => {
+    sessionManager.appendModelChange(next.provider, next.id);
+    model = next;
+    return true;
+  });
   const sendMessage = vi.fn();
   const compact = vi.fn((opts: { onComplete?: () => void; onError?: (err: Error) => void }) => {
     queueMicrotask(() => opts.onComplete?.());
@@ -96,7 +106,7 @@ function createMockRuntime(options: {
     },
     registerCommand: vi.fn(),
     appendEntry: (customType: string, data: unknown) => {
-      entries.push({ type: "custom", customType, data });
+      sessionManager.appendCustomEntry(customType, data);
     },
     sendMessage,
     setModel,
@@ -108,10 +118,8 @@ function createMockRuntime(options: {
     cwd: process.cwd(),
     mode: "rpc",
     hasUI: true,
-    model: {
-      id: DEFAULT_MOCK_MODEL.id,
-      name: DEFAULT_MOCK_MODEL.name,
-      provider: DEFAULT_MOCK_MODEL.provider,
+    get model() {
+      return model;
     },
     thinkingLevel: "high",
     scopedModels: options.scopedModels,
@@ -125,11 +133,7 @@ function createMockRuntime(options: {
           ? { provider, id, name: "Fallback" }
           : undefined,
     },
-    sessionManager: {
-      getSessionId: () => "adaptive-test-session",
-      getLeafId: () => "leaf-1",
-      getBranch: () => entries,
-    },
+    sessionManager,
     ui: {
       notify: (message: string, level = "info") => {
         notifications.push({ message, level });
@@ -434,7 +438,7 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       kind: "thinking_cycle",
       timestamp: "2026-12-21T12:20:00.000Z",
       model: DEFAULT_MOCK_MODEL,
-      sessionId: "adaptive-test-session",
+      sessionId: blocked.mockCtx.sessionManager.getSessionId(),
       turnIndex: 0,
       consecutiveLoops: 1,
       summary: "blocked-scope",
@@ -459,7 +463,7 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       kind: "thinking_cycle",
       timestamp: "2026-12-21T12:21:00.000Z",
       model: DEFAULT_MOCK_MODEL,
-      sessionId: "adaptive-test-session",
+      sessionId: allowed.mockCtx.sessionManager.getSessionId(),
       turnIndex: 0,
       consecutiveLoops: 1,
       summary: "allowed-scope",
@@ -509,6 +513,117 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
     expect(harness.session.thinkingLevel).toBe("high");
   });
 
+  function rewindModelChange(manager: SessionManager) {
+    const parentId = manager.getLeafEntry()?.parentId;
+    if (parentId == null) throw new Error("Expected a model change with a parent");
+    manager.branch(parentId);
+  }
+
+  it.each<{
+    name: string;
+    reasoning?: boolean;
+    globalDefault?: "medium";
+    appendAfterSwitch?: (manager: SessionManager) => void;
+    resumeAt?: "off" | "medium" | "high";
+  }>([
+    { name: "an unchanged thinking level", resumeAt: "high" },
+    { name: "Pi clamping thinking to off", reasoning: false, resumeAt: "off" },
+    {
+      name: "Pi applying the global thinking default",
+      globalDefault: "medium",
+      resumeAt: "medium",
+    },
+    {
+      name: "unrelated history after the switch",
+      reasoning: false,
+      appendAfterSwitch: (manager) => manager.appendCustomEntry("other:state"),
+    },
+    {
+      name: "an unrelated entry followed by a repeated model change",
+      appendAfterSwitch: (manager) => {
+        manager.appendCustomEntry("other:state");
+        manager.appendModelChange(FALLBACK_MOCK_MODEL.provider, FALLBACK_MOCK_MODEL.id);
+      },
+    },
+    {
+      name: "the branch moving back to the entry before the switch",
+      appendAfterSwitch: rewindModelChange,
+    },
+    {
+      name: "unrelated history on a side branch after the switch",
+      appendAfterSwitch: (manager) => {
+        const switchId = manager.getLeafId();
+        if (switchId === null) throw new Error("Expected a model change");
+        manager.appendCustomEntry("other:state");
+        manager.branch(switchId);
+      },
+    },
+    {
+      name: "a model change to the wrong model in the active branch",
+      appendAfterSwitch: (manager) => {
+        rewindModelChange(manager);
+        manager.appendModelChange(DEFAULT_MOCK_MODEL.provider, DEFAULT_MOCK_MODEL.id);
+      },
+    },
+    {
+      name: "a thinking entry that does not match the current thinking level",
+      appendAfterSwitch: (manager) => manager.appendThinkingLevelChange("low"),
+    },
+    {
+      name: "a thinking entry that repeats the same level",
+      appendAfterSwitch: (manager) => manager.appendThinkingLevelChange("high"),
+    },
+  ])(
+    "checks whether to resume after fallback with $name",
+    async ({ reasoning = true, globalDefault, appendAfterSwitch, resumeAt }) => {
+      const sessionManager = SessionManager.inMemory();
+      harness = await createPiSessionHarness({
+        sessionManager,
+        settingsManager: SettingsManager.inMemory(
+          globalDefault === undefined ? {} : { defaultThinkingLevel: globalDefault },
+        ),
+        models: [DEFAULT_MOCK_MODEL, { ...FALLBACK_MOCK_MODEL, reasoning }],
+        extensionFactories: [
+          (pi) => {
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: {
+                recovery: {
+                  delayMs: 0,
+                  maxConsecutiveAttempts: 1,
+                  strategies: ["model-fallback"],
+                },
+                fallback: {
+                  enabled: true,
+                  mode: "once",
+                  provider: FALLBACK_MOCK_MODEL.provider,
+                  modelId: FALLBACK_MOCK_MODEL.id,
+                },
+              },
+            });
+            pi.on("model_select", ({ model }) => {
+              if (model.provider === FALLBACK_MOCK_MODEL.provider) {
+                appendAfterSwitch?.(sessionManager);
+              }
+            });
+          },
+        ],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber === 1 ? { kind: "thinking-loop" } : { kind: "text", text: "Done." },
+      });
+
+      harness.session.setThinkingLevel("high");
+      await harness.session.prompt("Try fallback recovery");
+      await harness.waitForSettledIdle();
+
+      expect(
+        harness.providerRequests.map(({ modelId, reasoning }) => [modelId, reasoning ?? "off"]),
+      ).toEqual([
+        [DEFAULT_MOCK_MODEL.id, "high"],
+        ...(resumeAt === undefined ? [] : [[FALLBACK_MOCK_MODEL.id, resumeAt]]),
+      ]);
+    },
+  );
+
   it("groups context usage buckets and triggers compaction before resuming when threshold is met", async () => {
     const baseRecord: RecoveryHistoryRecord = {
       timestamp: "2026-12-21T12:00:00.000Z",
@@ -548,7 +663,7 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
       kind: "thinking_cycle",
       timestamp: "2026-12-21T12:25:00.000Z",
       model: DEFAULT_MOCK_MODEL,
-      sessionId: "adaptive-test-session",
+      sessionId: rig.mockCtx.sessionManager.getSessionId(),
       turnIndex: 0,
       consecutiveLoops: 1,
       summary: "compact-trigger",

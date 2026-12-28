@@ -107,6 +107,15 @@ function buildReadSignature(args: Record<string, unknown>): string {
   return `${filePath}#${offset}:${limit}`;
 }
 
+function serializeProgressArgs(args: Record<string, unknown>): string {
+  return JSON.stringify(args, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(
+      Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+  });
+}
+
 function hashShortText(text: string): string {
   let hash = 2166136261;
   for (let i = 0; i < text.length; i += 1) {
@@ -185,7 +194,7 @@ function buildExtensionSignature(
   args: Record<string, unknown>,
   resultText: string,
 ): string {
-  return `${toolKey}:${hashShortText(`${JSON.stringify(args)}\u0000${resultText}`)}`;
+  return `${toolKey}:${hashShortText(`${serializeProgressArgs(args)}\u0000${resultText}`)}`;
 }
 
 export function classifyToolProgress(input: {
@@ -236,7 +245,7 @@ export function classifyToolProgress(input: {
 
   if (toolKey === "edit") {
     const editedPath = normalizeStringArg(args, "path");
-    const sig = hashShortText(JSON.stringify(args));
+    const sig = hashShortText(serializeProgressArgs(args));
     const prev = Object.hasOwn(snapshot.editSignaturesByPath, editedPath)
       ? (snapshot.editSignaturesByPath[editedPath] ?? [])
       : [];
@@ -276,7 +285,7 @@ export function classifyToolProgress(input: {
   }
 
   if (toolKey === "grep" || toolKey === "find" || toolKey === "ls") {
-    const sig = `${toolKey}:${hashShortText(`${JSON.stringify(args)}:${resultText}`)}`;
+    const sig = `${toolKey}:${hashShortText(`${serializeProgressArgs(args)}:${resultText}`)}`;
     if (snapshot.searchSignatures.includes(sig)) {
       return { progress: "none", nextSnapshot: snapshot };
     }

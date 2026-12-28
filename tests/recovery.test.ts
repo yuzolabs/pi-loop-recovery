@@ -539,6 +539,105 @@ describe("Recovery Ladder and progress budgets", () => {
     expect(teePipe.progress).toBe("strong");
   });
 
+  it.each(["grep", "find", "ls"])(
+    "ignores reordered %s arguments but notices new results",
+    (toolName) => {
+      const input = {
+        toolName,
+        isError: false,
+        resultText: "src/example.ts",
+      };
+      const first = classifyToolProgress({
+        ...input,
+        args: { pattern: "example", path: "src" },
+        snapshot: createEmptyProgressTracker(),
+      });
+      expect(first.progress).toBe("weak");
+
+      const repeat = {
+        ...input,
+        args: { path: "src", pattern: "example" },
+        snapshot: first.nextSnapshot,
+      };
+      expect(classifyToolProgress(repeat).progress).toBe("none");
+      expect(classifyToolProgress({ ...repeat, resultText: "src/another.ts" }).progress).toBe(
+        "weak",
+      );
+    },
+  );
+
+  it.each([
+    { toolName: "edit", newText: "new", expectedRequests: 5 },
+    { toolName: "mcp__local__act", newText: "new", expectedRequests: 5 },
+    { toolName: "edit", newText: "updated", expectedRequests: 6 },
+    { toolName: "mcp__local__act", newText: "updated", expectedRequests: 6 },
+  ])(
+    "makes $expectedRequests provider requests when repeating $toolName with newText=$newText",
+    async ({ toolName, newText, expectedRequests }) => {
+      const tool: ToolDefinition = {
+        name: toolName,
+        label: toolName,
+        description: "Return the same result for both calls",
+        parameters: Type.Object({
+          path: Type.String(),
+          edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() })),
+        }),
+        execute: async () => ({ content: [{ type: "text", text: "edited" }], details: undefined }),
+      };
+      const readTool: ToolDefinition = {
+        name: "read",
+        label: "read",
+        description: "Report weak progress before the first loop",
+        parameters: Type.Object({ path: Type.String() }),
+        execute: async () => ({ content: [{ type: "text", text: "read" }], details: undefined }),
+      };
+      harness = await createPiSessionHarness({
+        customTools: [tool, readTool],
+        extensionFactories: [
+          (pi) =>
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: { recovery: { delayMs: 0, maxConsecutiveAttempts: 1 } },
+            }),
+        ],
+        scriptedTurns: ({ callNumber }) => {
+          switch (callNumber) {
+            case 1:
+              return {
+                kind: "tool-call",
+                toolName,
+                args: { path: "example.ts", edits: [{ oldText: "old", newText: "new" }] },
+                toolCallId: "first-edit",
+              };
+            case 2:
+              return {
+                kind: "tool-call",
+                toolName: "read",
+                args: { path: "README.md" },
+                toolCallId: "read",
+              };
+            case 3:
+            case 5:
+              return { kind: "semantic-loop" };
+            case 4:
+              return {
+                kind: "tool-call",
+                toolName,
+                args: { edits: [{ newText, oldText: "old" }], path: "example.ts" },
+                toolCallId: "second-edit",
+              };
+            default:
+              return { kind: "text", text: "Done." };
+          }
+        },
+      });
+
+      await harness.session.prompt("Resume the task only if the retry budget allows it");
+      await harness.waitForSettledIdle();
+
+      expect(harness.providerRequests).toHaveLength(expectedRequests);
+    },
+  );
+
   it("removes stale failed loop-recovery prompts so only the active strategy prompt stays on wire", async () => {
     let clockMs = 1_700_000_000_000;
     harness = await createPiSessionHarness({

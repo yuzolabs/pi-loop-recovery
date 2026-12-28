@@ -689,6 +689,62 @@ describe("pi-loop-recovery mandatory scenarios T01-T18", () => {
     expect(harness.providerRequests).toHaveLength(1);
   });
 
+  it.each(["text", "thinking"])(
+    "preserves clean blocks through recovery and reload after a later %s loop",
+    async (loopType) => {
+      const dir = createIsolatedTempDir("pi-lr-blocks-");
+      tempDirs.push(dir);
+      const sm = SessionManager.create(dir, dir);
+      const enableRecovery = (pi: ExtensionAPI) =>
+        registerLoopRecoveryExtension(pi, { configOverrides: { recovery: { delayMs: 0 } } });
+      const cleanThinking = "Clean plan.";
+      const cleanText = "Normal output must survive intact.";
+      const repeated = "Repeat this synthetic sentence verbatim. ".repeat(14);
+      harness = await createPiSessionHarness({
+        cwd: dir,
+        sessionManager: sm,
+        extensionFactories: [enableRecovery],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber === 1
+            ? {
+                kind: "text",
+                thinking: cleanThinking,
+                text: cleanText,
+                ...(loopType === "text"
+                  ? { extraTextBlocks: [`OK! ${repeated}`] }
+                  : { extraThinkingBlocks: [repeated] }),
+                delayMs: 5,
+              }
+            : { kind: "text", text: "Recovered." },
+      });
+
+      await harness.session.prompt("Start task");
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests).toHaveLength(2);
+      const recovered = harness.providerRequests[1]?.messages.find((m) => m.role === "assistant");
+      const sessionFile = sm.getSessionFile();
+      if (sessionFile === undefined) throw new Error("Expected a persisted session file");
+      harness.dispose();
+
+      harness = await createPiSessionHarness({
+        cwd: dir,
+        sessionManager: SessionManager.open(sessionFile, dir),
+        extensionFactories: [enableRecovery],
+        scriptedTurns: () => ({ kind: "text", text: "Follow-up turn." }),
+      });
+      await harness.session.prompt("Continue task");
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests).toHaveLength(1);
+      const reopened = harness.providerRequests[0]?.messages.find((m) => m.role === "assistant");
+      const expectedBlocks = [{ type: "thinking", thinking: cleanThinking }];
+      const expectedContent =
+        loopType === "text"
+          ? [...expectedBlocks, { type: "text", text: cleanText }, { type: "text", text: "OK!" }]
+          : expectedBlocks;
+      expect([recovered?.content, reopened?.content]).toEqual([expectedContent, expectedContent]);
+    },
+  );
+
   it("T17: restores exclusions on session reload without auto-resuming spontaneously", async () => {
     const dir = createIsolatedTempDir("pi-lr-reload-");
     tempDirs.push(dir);

@@ -51,11 +51,14 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function parseOutputPrefixLengths(raw: unknown): Record<string, number> {
+function parseNonNegativeNumberMap(
+  raw: unknown,
+  isValid: (value: number) => boolean,
+): Record<string, number> {
   if (!isPlainRecord(raw)) return {};
   const result: Record<string, number> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    if (typeof value === "number" && value >= 0 && isValid(value)) {
       result[key] = value;
     }
   }
@@ -100,7 +103,14 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   const exclusionState: ContextExclusionState = {
     excludedAssistantTimestamps: [...excludedAssistantTimestamps],
     excludedRecoveryAttemptIds: [...excludedRecoveryAttemptIds],
-    outputPrefixLengths: parseOutputPrefixLengths(exclusionRaw["outputPrefixLengths"]),
+    outputPrefixLengths: parseNonNegativeNumberMap(
+      exclusionRaw["outputPrefixLengths"],
+      Number.isFinite,
+    ),
+    targetContentIndices: parseNonNegativeNumberMap(
+      exclusionRaw["targetContentIndices"],
+      Number.isInteger,
+    ),
   };
   const budget: RetryBudgetState = {
     consecutiveAttempts,

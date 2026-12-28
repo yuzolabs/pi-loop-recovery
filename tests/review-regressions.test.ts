@@ -445,6 +445,23 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it("restores only non-negative integer positions for interrupted blocks", () => {
+    const state = parsePersistedRecoveryState({
+      version: 1,
+      enabled: true,
+      exclusionState: {
+        excludedAssistantTimestamps: [42, 43, 44],
+        excludedRecoveryAttemptIds: [],
+        outputPrefixLengths: { "42": 3 },
+        targetContentIndices: { "42": 0, "43": -1, "44": 1.5 },
+      },
+      budget: { consecutiveAttempts: 0, taskAttempts: 0, windowAttemptTimestampsMs: [] },
+      handledDetectionKeys: [],
+    });
+    expect(state?.exclusionState.outputPrefixLengths).toEqual({ "42": 3 });
+    expect(state?.exclusionState.targetContentIndices).toEqual({ "42": 0 });
+  });
+
   it("keeps non-explicit persisted enabled state from shadowing disabled config", async () => {
     const implicitEnabled: LoopRecoveryStateEntryData = {
       version: 1,

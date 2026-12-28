@@ -33,6 +33,7 @@ function sanitizeAssistantMessage(
   message: AssistantMessage,
   isTimestampExcluded: boolean,
   cleanOutputPrefixLength: number | undefined,
+  targetContentIndex: number | undefined,
   completedToolCallIds: ReadonlySet<string>,
 ): {
   changed: boolean;
@@ -52,6 +53,14 @@ function sanitizeAssistantMessage(
     return { changed: false, dropped: false, droppedToolCallIds: [], message };
   }
 
+  const targetBlock =
+    targetContentIndex !== undefined && Number.isInteger(targetContentIndex)
+      ? message.content[targetContentIndex]
+      : undefined;
+  const hasTarget =
+    targetBlock !== undefined &&
+    (cleanOutputPrefixLength === undefined || targetBlock.type === "text");
+
   let lastCompletedToolIndex = -1;
   for (let i = 0; i < message.content.length; i += 1) {
     const block = message.content[i];
@@ -70,13 +79,11 @@ function sanitizeAssistantMessage(
 
     if (block.type === "thinking") {
       const hasThinkingMarker = findTerminalMarker(block.thinking) !== -1;
-      const isTrailingAfterCompletedTool =
-        lastCompletedToolIndex !== -1 && i > lastCompletedToolIndex;
       const shouldDropThinking =
         hasThinkingMarker ||
         (isTimestampExcluded &&
           isInterruptedStop &&
-          (lastCompletedToolIndex === -1 || isTrailingAfterCompletedTool));
+          (hasTarget ? i === targetContentIndex : i > lastCompletedToolIndex));
       if (shouldDropThinking) {
         modified = true;
         continue;
@@ -87,7 +94,11 @@ function sanitizeAssistantMessage(
 
     if (block.type === "text") {
       const markerIdx = findTerminalMarker(block.text);
-      if (cleanOutputPrefixLength !== undefined && cleanOutputPrefixLength < block.text.length) {
+      if (
+        cleanOutputPrefixLength !== undefined &&
+        (!hasTarget || i === targetContentIndex) &&
+        cleanOutputPrefixLength < block.text.length
+      ) {
         modified = true;
         const cleanPrefix = block.text.slice(0, cleanOutputPrefixLength).trimEnd();
         if (cleanPrefix.length > 0) {
@@ -183,6 +194,7 @@ export function sanitizeLoopContextMessages(input: {
         typeof prefixLength === "number" && Number.isFinite(prefixLength) && prefixLength >= 0
           ? prefixLength
           : undefined,
+        input.exclusionState.targetContentIndices?.[message.timestamp],
         completedToolCallIds,
       );
       if (result.changed) {

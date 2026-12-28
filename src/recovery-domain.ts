@@ -138,6 +138,7 @@ export interface ContextExclusionState {
   excludedAssistantTimestamps: number[];
   excludedRecoveryAttemptIds: string[];
   outputPrefixLengths?: Record<string, number>;
+  targetContentIndices?: Record<string, number>;
 }
 
 export type TurnProgressKind = "none" | "weak" | "strong" | "candidate-complete";

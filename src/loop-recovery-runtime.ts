@@ -244,6 +244,7 @@ export function registerLoopRecoveryExtension(
         excludedAssistantTimestamps: [...exclusionState.excludedAssistantTimestamps],
         excludedRecoveryAttemptIds: [...exclusionState.excludedRecoveryAttemptIds],
         outputPrefixLengths: { ...(exclusionState.outputPrefixLengths ?? {}) },
+        targetContentIndices: { ...exclusionState.targetContentIndices },
       },
       budget: {
         consecutiveAttempts: budget.consecutiveAttempts,
@@ -510,14 +511,21 @@ export function registerLoopRecoveryExtension(
     unsubscribeTerminalInput = undefined;
   };
 
-  const recordAbortedAssistantExclusion = (timestamp: number, cleanPrefixLength: number | null) => {
+  const recordAbortedAssistantExclusion = (timestamp: number, detection: DetectedLoopEvent) => {
     if (!exclusionState.excludedAssistantTimestamps.includes(timestamp)) {
       exclusionState.excludedAssistantTimestamps.push(timestamp);
     }
-    if (cleanPrefixLength !== null) {
-      const prefixMap = exclusionState.outputPrefixLengths ?? {};
-      prefixMap[String(timestamp)] = cleanPrefixLength;
-      exclusionState.outputPrefixLengths = prefixMap;
+    const timestampKey = String(timestamp);
+    if (
+      (detection.kind === "output_repeat" || detection.kind === "output_cycle") &&
+      detection.cleanPrefixLength !== null
+    ) {
+      exclusionState.outputPrefixLengths ??= {};
+      exclusionState.outputPrefixLengths[timestampKey] = detection.cleanPrefixLength;
+    }
+    if (detection.targetContentIndex !== null) {
+      exclusionState.targetContentIndices ??= {};
+      exclusionState.targetContentIndices[timestampKey] = detection.targetContentIndex;
     }
     if (
       lastRecoveryAttemptId !== null &&
@@ -597,11 +605,7 @@ export function registerLoopRecoveryExtension(
     }
 
     if (lastAbortedAssistantTimestamp !== undefined) {
-      const prefix =
-        detection.kind === "output_repeat" || detection.kind === "output_cycle"
-          ? detection.cleanPrefixLength
-          : null;
-      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, prefix);
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, detection);
     }
 
     machineState = {
@@ -1118,12 +1122,7 @@ export function registerLoopRecoveryExtension(
     if (aborted) {
       lastAbortedAssistantTimestamp = timestamp;
       if (machineState.kind === "detected") {
-        const prefix =
-          machineState.detection.kind === "output_repeat" ||
-          machineState.detection.kind === "output_cycle"
-            ? machineState.detection.cleanPrefixLength
-            : null;
-        recordAbortedAssistantExclusion(timestamp, prefix);
+        recordAbortedAssistantExclusion(timestamp, machineState.detection);
         machineState = { ...machineState, abortedAssistantTimestamp: timestamp };
       }
       return finishedAfterStreamAbort
@@ -1145,7 +1144,7 @@ export function registerLoopRecoveryExtension(
               blockedToolCallIds.add(block.id);
             }
           }
-          recordAbortedAssistantExclusion(event.message.timestamp, null);
+          recordAbortedAssistantExclusion(event.message.timestamp, detection);
           ingestDetection(detection);
           ctx.abort();
           if (hit.kind === "reasoning_stagnation") {
@@ -1228,11 +1227,7 @@ export function registerLoopRecoveryExtension(
       lastAbortedAssistantTimestamp !== undefined &&
       machineState.kind === "detected"
     ) {
-      const prefix =
-        detection.kind === "output_repeat" || detection.kind === "output_cycle"
-          ? detection.cleanPrefixLength
-          : null;
-      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, prefix);
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, detection);
     }
 
     if (

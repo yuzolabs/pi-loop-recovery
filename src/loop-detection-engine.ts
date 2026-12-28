@@ -788,7 +788,9 @@ export function parseExternalDetectionPayload(raw: unknown): DetectedLoopEvent |
     turnIndex,
     consecutiveLoops,
     cleanPrefixLength:
-      typeof cleanPrefixRaw === "number" && Number.isFinite(cleanPrefixRaw) && cleanPrefixRaw >= 0
+      typeof cleanPrefixRaw === "number" &&
+      Number.isSafeInteger(cleanPrefixRaw) &&
+      cleanPrefixRaw >= 0
         ? cleanPrefixRaw
         : null,
     targetContentIndex:

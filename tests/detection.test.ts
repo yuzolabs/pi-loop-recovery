@@ -135,6 +135,27 @@ describe("Standalone loop detection engine", () => {
     expect(parseExternalDetectionPayload({ ...base, turnIndex: -1 })).toBeNull();
   });
 
+  it.each([
+    [1.5, null],
+    [-1, null],
+    [Number.MAX_SAFE_INTEGER + 1, null],
+    [Number.POSITIVE_INFINITY, null],
+    ["2", null],
+    [0, 0],
+    [2, 2],
+  ])("parses the external output prefix %s as %s", (cleanPrefixLength, expected) => {
+    const result = parseExternalDetectionPayload({
+      kind: "output_repeat",
+      timestamp: "2026-12-21T12:00:00.000Z",
+      sessionId: "reg-session",
+      turnIndex: 1,
+      consecutiveLoops: 1,
+      cleanPrefixLength,
+    });
+
+    expect(result?.cleanPrefixLength).toBe(expected);
+  });
+
   it("ignores shared 3-line idioms across sibling switch cases, class methods, and interpolations", () => {
     const cases = [
       { kind: "navigate", call: "session.navigate(input.tabId, input.url)" },

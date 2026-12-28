@@ -47,19 +47,19 @@ function sanitizeAssistantMessage(
       (block.type === "text" && findTerminalMarker(block.text) !== -1),
   );
   const isInterruptedStop = message.stopReason === "aborted" || message.stopReason === "length";
-  const isTainted = (isTimestampExcluded && isInterruptedStop) || hasMarker;
+  const isExcludedInterruption = isTimestampExcluded && isInterruptedStop;
 
-  if (!isTainted && cleanOutputPrefixLength === undefined) {
+  if (!isExcludedInterruption && !hasMarker) {
     return { changed: false, dropped: false, droppedToolCallIds: [], message };
   }
 
+  const prefixLength = isExcludedInterruption ? cleanOutputPrefixLength : undefined;
   const targetBlock =
     targetContentIndex !== undefined && Number.isInteger(targetContentIndex)
       ? message.content[targetContentIndex]
       : undefined;
   const hasTarget =
-    targetBlock !== undefined &&
-    (cleanOutputPrefixLength === undefined || targetBlock.type === "text");
+    targetBlock !== undefined && (prefixLength === undefined || targetBlock.type === "text");
 
   let lastCompletedToolIndex = -1;
   for (let i = 0; i < message.content.length; i += 1) {
@@ -81,8 +81,7 @@ function sanitizeAssistantMessage(
       const hasThinkingMarker = findTerminalMarker(block.thinking) !== -1;
       const shouldDropThinking =
         hasThinkingMarker ||
-        (isTimestampExcluded &&
-          isInterruptedStop &&
+        (isExcludedInterruption &&
           (hasTarget ? i === targetContentIndex : i > lastCompletedToolIndex));
       if (shouldDropThinking) {
         modified = true;
@@ -94,21 +93,14 @@ function sanitizeAssistantMessage(
 
     if (block.type === "text") {
       const markerIdx = findTerminalMarker(block.text);
-      if (
-        cleanOutputPrefixLength !== undefined &&
-        (!hasTarget || i === targetContentIndex) &&
-        cleanOutputPrefixLength < block.text.length
-      ) {
+      const prefixEnd =
+        !hasTarget || i === targetContentIndex
+          ? (prefixLength ?? block.text.length)
+          : block.text.length;
+      const cleanEnd = Math.min(prefixEnd, markerIdx === -1 ? block.text.length : markerIdx);
+      if (cleanEnd < block.text.length) {
         modified = true;
-        const cleanPrefix = block.text.slice(0, cleanOutputPrefixLength).trimEnd();
-        if (cleanPrefix.length > 0) {
-          nextContent.push({ type: "text", text: cleanPrefix });
-        }
-        continue;
-      }
-      if (markerIdx !== -1) {
-        modified = true;
-        const cleanPrefix = block.text.slice(0, markerIdx).trimEnd();
+        const cleanPrefix = block.text.slice(0, cleanEnd).trimEnd();
         if (cleanPrefix.length > 0) {
           nextContent.push({ type: "text", text: cleanPrefix });
         }
@@ -191,7 +183,7 @@ export function sanitizeLoopContextMessages(input: {
       const result = sanitizeAssistantMessage(
         message,
         excludedTimestamps.has(message.timestamp),
-        typeof prefixLength === "number" && Number.isFinite(prefixLength) && prefixLength >= 0
+        typeof prefixLength === "number" && Number.isSafeInteger(prefixLength) && prefixLength >= 0
           ? prefixLength
           : undefined,
         input.exclusionState.targetContentIndices?.[message.timestamp],

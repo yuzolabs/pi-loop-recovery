@@ -799,6 +799,30 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 0/0 (0%), unknown 1");
   });
 
+  it("restores only non-negative safe integer output prefix lengths", () => {
+    const state = parsePersistedRecoveryState({
+      version: 1,
+      enabled: true,
+      exclusionState: {
+        excludedAssistantTimestamps: [42, 43, 44, 45, 46, 47, 48],
+        excludedRecoveryAttemptIds: [],
+        outputPrefixLengths: {
+          "42": 2,
+          "43": 0,
+          "44": 1.5,
+          "45": -1,
+          "46": Number.MAX_SAFE_INTEGER + 1,
+          "47": Number.POSITIVE_INFINITY,
+          "48": "2",
+        },
+      },
+      budget: { consecutiveAttempts: 0, taskAttempts: 0, windowAttemptTimestampsMs: [] },
+      handledDetectionKeys: [],
+    });
+
+    expect(state?.exclusionState.outputPrefixLengths).toEqual({ "42": 2, "43": 0 });
+  });
+
   it("enforces nested project fallback strip, finite persisted numbers, and safe config invariants", () => {
     const resolved = resolveEffectiveConfig({
       globalConfig: {

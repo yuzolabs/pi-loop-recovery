@@ -105,7 +105,7 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
     excludedRecoveryAttemptIds: [...excludedRecoveryAttemptIds],
     outputPrefixLengths: parseNonNegativeNumberMap(
       exclusionRaw["outputPrefixLengths"],
-      Number.isFinite,
+      Number.isSafeInteger,
     ),
     targetContentIndices: parseNonNegativeNumberMap(
       exclusionRaw["targetContentIndices"],

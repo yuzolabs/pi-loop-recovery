@@ -127,6 +127,90 @@ describe("sanitizeLoopContextMessages", () => {
     expect(cleaned.content).toEqual([{ type: "text", text: "Summary before loop." }]);
   });
 
+  it.each([
+    { stopReason: "stop", excluded: false, length: 4 },
+    { stopReason: "stop", excluded: true, length: 4 },
+    { stopReason: "aborted", excluded: false, length: 4 },
+    { stopReason: "length", excluded: false, length: 4 },
+    { stopReason: "aborted", excluded: true, length: 1.5 },
+  ] as const)(
+    "ignores prefix length $length for a $stopReason response (excluded: $excluded)",
+    ({ stopReason, excluded, length }) => {
+      const assistant = makeAssistant({
+        content: [{ type: "text", text: "Keep this message." }],
+        stopReason,
+        timestamp: 10,
+      });
+      const messages = [assistant];
+
+      const result = sanitizeLoopContextMessages({
+        messages,
+        exclusionState: {
+          excludedAssistantTimestamps: excluded ? [10] : [],
+          excludedRecoveryAttemptIds: [],
+          outputPrefixLengths: { "10": length },
+        },
+        config: DEFAULT_LOOP_RECOVERY_CONFIG,
+        activeAttemptId: null,
+      });
+
+      expect(result.changed).toBe(false);
+      expect(result.messages).toBe(messages);
+    },
+  );
+
+  const marked = `Keep this message. ${LOOP_RECOVERY_TRUNCATION_MARKER}`;
+  const quoted = `Example: ${LOOP_RECOVERY_TRUNCATION_MARKER} is a marker.`;
+  it.each([
+    { stopReason: "stop", text: marked, prefixLength: 4, expected: "Keep this message." },
+    { stopReason: "length", text: marked, prefixLength: 30, expected: "Keep this message." },
+    {
+      stopReason: "length",
+      text: `${marked}  `,
+      prefixLength: marked.length,
+      expected: "Keep this message.",
+    },
+    {
+      stopReason: "aborted",
+      text: `${quoted} repeat`,
+      prefixLength: quoted.length,
+      expected: quoted,
+    },
+    {
+      stopReason: "aborted",
+      text: `${quoted} ${LOOP_RECOVERY_TRUNCATION_MARKER}`,
+      prefixLength: quoted.length + 4,
+      expected: quoted,
+    },
+    { stopReason: "aborted", text: "Repeat", prefixLength: 0, expected: "" },
+  ] as const)(
+    "keeps only clean text for $stopReason with prefix length $prefixLength",
+    ({ stopReason, text, prefixLength, expected }) => {
+      const assistant = makeAssistant({
+        content: [{ type: "text", text }],
+        stopReason,
+        timestamp: 10,
+      });
+
+      const result = sanitizeLoopContextMessages({
+        messages: [assistant],
+        exclusionState: {
+          excludedAssistantTimestamps: [10],
+          excludedRecoveryAttemptIds: [],
+          outputPrefixLengths: { "10": prefixLength },
+        },
+        config: DEFAULT_LOOP_RECOVERY_CONFIG,
+        activeAttemptId: null,
+      });
+
+      expect(result.messages).toEqual(
+        expected === ""
+          ? []
+          : [{ ...assistant, stopReason: "stop", content: [{ type: "text", text: expected }] }],
+      );
+    },
+  );
+
   it("preserves completed toolCall and toolResult pairs while stripping trailing tainted thinking and stale recovery messages", () => {
     const toolResult: ToolResultMessage = {
       role: "toolResult",

@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  type BigIntStats,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -65,29 +72,33 @@ function parseJsonLine(line: string): Record<string, unknown> | null {
 function collectSessionFiles(targetPath: string): string[] {
   const out: string[] = [];
   const stack = [targetPath];
+  const visited = new Set<string>();
   while (stack.length > 0) {
     const current = stack.pop();
     if (current === undefined) continue;
-    let stats: ReturnType<typeof statSync>;
+    let stats: BigIntStats;
     try {
-      stats = statSync(current);
+      stats = statSync(current, { bigint: true });
     } catch {
       continue;
     }
-    if (stats.isFile()) {
-      if (current.endsWith(".jsonl")) out.push(current);
+    const identity = `${stats.dev}:${stats.ino}`;
+    if (visited.has(identity)) continue;
+    if (stats.isFile() && current.endsWith(".jsonl")) {
+      out.push(current);
+    } else if (stats.isDirectory()) {
+      try {
+        const directory = realpathSync.native(current);
+        for (const name of readdirSync(directory)) {
+          stack.push(path.join(directory, name));
+        }
+      } catch {
+        continue;
+      }
+    } else {
       continue;
     }
-    if (!stats.isDirectory()) continue;
-    let entryNames: string[];
-    try {
-      entryNames = readdirSync(current, { withFileTypes: true }).map((entry) => entry.name);
-    } catch {
-      continue;
-    }
-    for (const entryName of entryNames) {
-      stack.push(path.join(current, entryName));
-    }
+    visited.add(identity);
   }
   return out;
 }

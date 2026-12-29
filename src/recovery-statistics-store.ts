@@ -51,11 +51,14 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function parseOutputPrefixLengths(raw: unknown): Record<string, number> {
+function parseNonNegativeNumberMap(
+  raw: unknown,
+  isValid: (value: number) => boolean,
+): Record<string, number> {
   if (!isPlainRecord(raw)) return {};
   const result: Record<string, number> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    if (typeof value === "number" && value >= 0 && isValid(value)) {
       result[key] = value;
     }
   }
@@ -93,10 +96,21 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
   const handledDetectionKeys = raw["handledDetectionKeys"];
   if (!isStringArray(handledDetectionKeys)) return null;
 
+  const suspendedReason =
+    typeof raw["suspendedReason"] === "string" ? raw["suspendedReason"] : null;
+  const hasUncertainSideEffects = raw["hasUncertainSideEffects"];
+
   const exclusionState: ContextExclusionState = {
     excludedAssistantTimestamps: [...excludedAssistantTimestamps],
     excludedRecoveryAttemptIds: [...excludedRecoveryAttemptIds],
-    outputPrefixLengths: parseOutputPrefixLengths(exclusionRaw["outputPrefixLengths"]),
+    outputPrefixLengths: parseNonNegativeNumberMap(
+      exclusionRaw["outputPrefixLengths"],
+      Number.isSafeInteger,
+    ),
+    targetContentIndices: parseNonNegativeNumberMap(
+      exclusionRaw["targetContentIndices"],
+      Number.isInteger,
+    ),
   };
   const budget: RetryBudgetState = {
     consecutiveAttempts,
@@ -113,7 +127,12 @@ export function parsePersistedRecoveryState(raw: unknown): LoopRecoveryStateEntr
     exclusionState,
     budget,
     handledDetectionKeys: [...handledDetectionKeys],
-    suspendedReason: typeof raw["suspendedReason"] === "string" ? raw["suspendedReason"] : null,
+    suspendedReason,
+    hasUncertainSideEffects:
+      typeof hasUncertainSideEffects === "boolean"
+        ? hasUncertainSideEffects
+        : suspendedReason ===
+          "Uncertain tool execution outcome detected; refusing unsafe auto-resume.",
     lastCompletedAction:
       typeof raw["lastCompletedAction"] === "string" ? raw["lastCompletedAction"] : null,
   };
@@ -181,6 +200,20 @@ export function parsePersistedHistoryProgressUpdate(raw: unknown): HistoryProgre
     return null;
   }
   return { recordTimestamp, sessionId, attemptNumber, progressed };
+}
+
+export function applyHistoryProgressUpdate(
+  records: readonly RecoveryHistoryRecord[],
+  update: HistoryProgressUpdate,
+): void {
+  const record = records.findLast(
+    (candidate) =>
+      candidate.outcome === "resumed" &&
+      candidate.timestamp === update.recordTimestamp &&
+      candidate.sessionId === update.sessionId &&
+      candidate.attemptNumber === update.attemptNumber,
+  );
+  if (record !== undefined) record.progressed = update.progressed;
 }
 
 export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord | null {

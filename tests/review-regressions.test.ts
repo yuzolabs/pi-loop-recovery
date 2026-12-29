@@ -88,7 +88,12 @@ function createRuntimeRig(options?: {
   let terminalListener: ((data: string) => unknown) | undefined;
   let idle = true;
   let activeBranch = entries;
-  const setModel = vi.fn(options?.setModelImpl ?? (async () => true));
+  let model = PRIMARY_MODEL;
+  const setModel = vi.fn(async (next: typeof PRIMARY_MODEL) => {
+    const switched = options?.setModelImpl ? await options.setModelImpl(next) : true;
+    if (switched) model = next;
+    return switched;
+  });
   const sendMessage = vi.fn();
   const compact = vi.fn(
     options?.compactImpl ??
@@ -130,7 +135,9 @@ function createRuntimeRig(options?: {
     cwd: process.cwd(),
     mode: options?.mode ?? "rpc",
     hasUI: true,
-    model: PRIMARY_MODEL,
+    get model() {
+      return model;
+    },
     thinkingLevel: "high",
     scopedModels: options?.scopedModels ?? [],
     isProjectTrusted: () => false,
@@ -445,6 +452,23 @@ describe("Security and correctness regression coverage", () => {
     expect(rig.sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it("restores only non-negative integer positions for interrupted blocks", () => {
+    const state = parsePersistedRecoveryState({
+      version: 1,
+      enabled: true,
+      exclusionState: {
+        excludedAssistantTimestamps: [42, 43, 44],
+        excludedRecoveryAttemptIds: [],
+        outputPrefixLengths: { "42": 3 },
+        targetContentIndices: { "42": 0, "43": -1, "44": 1.5 },
+      },
+      budget: { consecutiveAttempts: 0, taskAttempts: 0, windowAttemptTimestampsMs: [] },
+      handledDetectionKeys: [],
+    });
+    expect(state?.exclusionState.outputPrefixLengths).toEqual({ "42": 3 });
+    expect(state?.exclusionState.targetContentIndices).toEqual({ "42": 0 });
+  });
+
   it("keeps non-explicit persisted enabled state from shadowing disabled config", async () => {
     const implicitEnabled: LoopRecoveryStateEntryData = {
       version: 1,
@@ -522,6 +546,51 @@ describe("Security and correctness regression coverage", () => {
     await rig.runCommand("history");
     expect(rig.notifications.at(-1)?.message).toContain("No detection or recovery records");
   });
+
+  it.each([
+    { detected: false, aborted: true, release: "reset" },
+    { detected: false, aborted: false, release: "new task" },
+    { detected: true, aborted: false, release: "reset" },
+    { detected: true, aborted: true, release: "new task" },
+  ])(
+    "keeps an interrupted tool locked until $release (detected=$detected, aborted=$aborted)",
+    async ({ detected, aborted, release }) => {
+      const rig = createRuntimeRig({ configOverrides: { logging: { enabled: false } } });
+      await rig.emit("session_start");
+      await rig.emit("tool_execution_start", { toolName: "edit", toolCallId: "edit-1" });
+      if (detected) rig.mockPi.events.emit(LOOP_RECOVERY_DETECTION_CHANNEL, makeDetection({}));
+      await rig.emit("tool_execution_end", {
+        toolName: "edit",
+        toolCallId: "edit-1",
+        isError: true,
+        result: { content: [{ type: "text", text: "Operation aborted" }] },
+      });
+      await rig.emit("agent_settled", { aborted });
+
+      const reopened = createRuntimeRig({ initialEntries: rig.entries });
+      await reopened.emit("session_start");
+      await reopened.runCommand("retry");
+      expect(reopened.sendMessage).not.toHaveBeenCalled();
+      expect(reopened.notifications.at(-1)?.message).toContain("/loop-recovery reset");
+
+      if (release === "reset") {
+        await reopened.runCommand("reset");
+      } else {
+        await reopened.emit("before_agent_start", { messageType: "user" });
+        await reopened.emit("message_end", {
+          message: {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: "Done" }],
+          },
+        });
+        await reopened.emit("agent_settled", { aborted: false });
+      }
+      await reopened.emit("session_start");
+      await reopened.runCommand("retry");
+      expect(reopened.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("resets userCancelled on /loop-recovery retry and blocks retry while busy", async () => {
     const rig = createRuntimeRig({
@@ -652,6 +721,52 @@ describe("Security and correctness regression coverage", () => {
     expect(historyMessage).toContain("progressed=true");
   });
 
+  it("reports progress for the latest matching resumed record at the time of each update", async () => {
+    const rig = createRuntimeRig();
+    const sessionId = rig.mockCtx.sessionManager.getSessionId();
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const record = (summary: string, attemptNumber: number, outcome = "resumed") =>
+      rig.mockPi.appendEntry(LOOP_RECOVERY_HISTORY_ENTRY_TYPE, {
+        timestamp,
+        sessionId,
+        attemptNumber,
+        summary,
+        outcome,
+        loopEvent: "output_repeat",
+        strategy: "clean-resume",
+      });
+    const progress = (progressed: boolean, attemptNumber: number) =>
+      rig.mockPi.appendEntry(LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE, {
+        recordTimestamp: timestamp,
+        sessionId,
+        attemptNumber,
+        progressed,
+      });
+
+    progress(true, 2);
+    record("future", 2);
+    record("first", 1);
+    progress(true, 1);
+    record("second", 1);
+    record("blocked", 1, "blocked-in-place");
+    progress(false, 1);
+    record("third", 1);
+    progress(false, 1);
+    progress(true, 1);
+
+    await rig.emit("session_start");
+    await rig.runCommand("history");
+    const report = rig.notifications.at(-1)?.message ?? "";
+    expect(report).toMatch(/\(future\).*progressed=unknown/);
+    expect(report).toMatch(/\(first\).*progressed=true/);
+    expect(report).toMatch(/\(second\).*progressed=false/);
+    expect(report).toMatch(/\(blocked\).*progressed=unknown/);
+    expect(report).toMatch(/\(third\).*progressed=true/);
+
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 2/3 (67%), unknown 1");
+  });
+
   it("does not mark a failed resumed turn as progressed after an error and a new user prompt", async () => {
     const rig = createRuntimeRig({
       configOverrides: { recovery: { delayMs: 0 } },
@@ -735,6 +850,30 @@ describe("Security and correctness regression coverage", () => {
     await rig.emit("session_start");
     await rig.runCommand("status");
     expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 0/0 (0%), unknown 1");
+  });
+
+  it("restores only non-negative safe integer output prefix lengths", () => {
+    const state = parsePersistedRecoveryState({
+      version: 1,
+      enabled: true,
+      exclusionState: {
+        excludedAssistantTimestamps: [42, 43, 44, 45, 46, 47, 48],
+        excludedRecoveryAttemptIds: [],
+        outputPrefixLengths: {
+          "42": 2,
+          "43": 0,
+          "44": 1.5,
+          "45": -1,
+          "46": Number.MAX_SAFE_INTEGER + 1,
+          "47": Number.POSITIVE_INFINITY,
+          "48": "2",
+        },
+      },
+      budget: { consecutiveAttempts: 0, taskAttempts: 0, windowAttemptTimestampsMs: [] },
+      handledDetectionKeys: [],
+    });
+
+    expect(state?.exclusionState.outputPrefixLengths).toEqual({ "42": 2, "43": 0 });
   });
 
   it("enforces nested project fallback strip, finite persisted numbers, and safe config invariants", () => {

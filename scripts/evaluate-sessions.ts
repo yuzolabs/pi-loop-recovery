@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  type BigIntStats,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -13,6 +20,7 @@ import {
 import { DEFAULT_LOOP_RECOVERY_CONFIG } from "../src/loop-recovery-config.ts";
 import { createEmptyExclusionState, type RecoveryHistoryRecord } from "../src/recovery-domain.ts";
 import {
+  applyHistoryProgressUpdate,
   LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
   LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
   parsePersistedHistoryProgressUpdate,
@@ -65,29 +73,33 @@ function parseJsonLine(line: string): Record<string, unknown> | null {
 function collectSessionFiles(targetPath: string): string[] {
   const out: string[] = [];
   const stack = [targetPath];
+  const visited = new Set<string>();
   while (stack.length > 0) {
     const current = stack.pop();
     if (current === undefined) continue;
-    let stats: ReturnType<typeof statSync>;
+    let stats: BigIntStats;
     try {
-      stats = statSync(current);
+      stats = statSync(current, { bigint: true });
     } catch {
       continue;
     }
-    if (stats.isFile()) {
-      if (current.endsWith(".jsonl")) out.push(current);
+    const identity = `${stats.dev}:${stats.ino}`;
+    if (visited.has(identity)) continue;
+    if (stats.isFile() && current.endsWith(".jsonl")) {
+      out.push(current);
+    } else if (stats.isDirectory()) {
+      try {
+        const directory = realpathSync.native(current);
+        for (const name of readdirSync(directory)) {
+          stack.push(path.join(directory, name));
+        }
+      } catch {
+        continue;
+      }
+    } else {
       continue;
     }
-    if (!stats.isDirectory()) continue;
-    let entryNames: string[];
-    try {
-      entryNames = readdirSync(current, { withFileTypes: true }).map((entry) => entry.name);
-    } catch {
-      continue;
-    }
-    for (const entryName of entryNames) {
-      stack.push(path.join(current, entryName));
-    }
+    visited.add(identity);
   }
   return out;
 }
@@ -268,22 +280,33 @@ function measureContextHookAverageMs(): number {
   return (performance.now() - start) / CONTEXT_BENCHMARK_ITERATIONS;
 }
 
-function resolveTargetPath(argv: readonly string[]): string {
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === undefined) continue;
-    if (arg === "--path") {
-      const next = argv[index + 1];
-      if (next !== undefined) return next;
-    } else if (!arg.startsWith("-")) {
-      return arg;
-    }
+function resolveTargetPath(argv: readonly string[]): string | null {
+  if (argv.length === 0) return path.join(os.homedir(), ".pi", "agent", "sessions");
+
+  const [arg, value] = argv;
+  if (argv.length === 2 && arg === "--path" && value && !value.startsWith("--")) {
+    return value;
   }
-  return path.join(os.homedir(), ".pi", "agent", "sessions");
+  if (argv.length !== 1 || !arg) return null;
+  if (arg.startsWith("--path=")) return arg.slice("--path=".length) || null;
+  return arg.startsWith("-") ? null : arg;
 }
 
 function main(): void {
-  const targetPath = resolveTargetPath(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && argv[0] === "--help") {
+    process.stdout.write(
+      "Usage: bun run eval:sessions [<path> | --path <path> | --path=<path> | --help]\n",
+    );
+    return;
+  }
+
+  const targetPath = resolveTargetPath(argv);
+  if (targetPath === null) {
+    process.stderr.write("Invalid session evaluation arguments.\n");
+    process.exitCode = 1;
+    return;
+  }
   if (!existsSync(targetPath)) {
     process.stderr.write("Session corpus path does not exist.\n");
     process.exitCode = 1;
@@ -327,12 +350,6 @@ function main(): void {
     }
     sessionFiles += 1;
     const historyRecords: RecoveryHistoryRecord[] = [];
-    const progressUpdates: Array<{
-      recordTimestamp: string;
-      sessionId: string;
-      attemptNumber: number;
-      progressed: boolean;
-    }> = [];
 
     for (const line of content.split("\n")) {
       const entry = parseJsonLine(line);
@@ -346,7 +363,7 @@ function main(): void {
           if (parsed !== null) historyRecords.push(parsed);
         } else if (customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE) {
           const parsed = parsePersistedHistoryProgressUpdate(entry["data"]);
-          if (parsed !== null) progressUpdates.push(parsed);
+          if (parsed !== null) applyHistoryProgressUpdate(historyRecords, parsed);
         }
         continue;
       }
@@ -426,21 +443,6 @@ function main(): void {
         if (messageHasThinking) {
           normalThinkingResponses += 1;
           if (messageThinkingHit) normalThinkingHitResponses += 1;
-        }
-      }
-    }
-
-    for (const update of progressUpdates) {
-      for (let index = historyRecords.length - 1; index >= 0; index -= 1) {
-        const record = historyRecords[index];
-        if (
-          record !== undefined &&
-          record.timestamp === update.recordTimestamp &&
-          record.sessionId === update.sessionId &&
-          record.attemptNumber === update.attemptNumber
-        ) {
-          record.progressed = update.progressed;
-          break;
         }
       }
     }

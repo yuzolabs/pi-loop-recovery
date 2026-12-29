@@ -22,10 +22,18 @@ function extractAttemptId(details: unknown): string | null {
   return typeof candidate === "string" ? candidate : null;
 }
 
+function findTerminalMarker(text: string): number {
+  const trimmed = text.trimEnd();
+  return trimmed.endsWith(LOOP_RECOVERY_TRUNCATION_MARKER)
+    ? trimmed.length - LOOP_RECOVERY_TRUNCATION_MARKER.length
+    : -1;
+}
+
 function sanitizeAssistantMessage(
   message: AssistantMessage,
   isTimestampExcluded: boolean,
   cleanOutputPrefixLength: number | undefined,
+  targetContentIndex: number | undefined,
   completedToolCallIds: ReadonlySet<string>,
 ): {
   changed: boolean;
@@ -35,15 +43,21 @@ function sanitizeAssistantMessage(
 } {
   const hasMarker = message.content.some(
     (block) =>
-      (block.type === "thinking" && block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER)) ||
-      (block.type === "text" && block.text.includes(LOOP_RECOVERY_TRUNCATION_MARKER)),
+      (block.type === "thinking" && findTerminalMarker(block.thinking) !== -1) ||
+      (block.type === "text" && findTerminalMarker(block.text) !== -1),
   );
   const isInterruptedStop = message.stopReason === "aborted" || message.stopReason === "length";
-  const isTainted = (isTimestampExcluded && isInterruptedStop) || hasMarker;
+  const isExcludedInterruption = isTimestampExcluded && isInterruptedStop;
 
-  if (!isTainted && cleanOutputPrefixLength === undefined) {
+  if (!isExcludedInterruption && !hasMarker) {
     return { changed: false, dropped: false, droppedToolCallIds: [], message };
   }
+
+  const prefixLength = isExcludedInterruption ? cleanOutputPrefixLength : undefined;
+  const singleLegacyOutput =
+    prefixLength !== undefined &&
+    targetContentIndex === undefined &&
+    message.content.filter((block) => block.type === "text").length === 1;
 
   let lastCompletedToolIndex = -1;
   for (let i = 0; i < message.content.length; i += 1) {
@@ -62,14 +76,14 @@ function sanitizeAssistantMessage(
     if (block === undefined) continue;
 
     if (block.type === "thinking") {
-      const hasThinkingMarker = block.thinking.includes(LOOP_RECOVERY_TRUNCATION_MARKER);
-      const isTrailingAfterCompletedTool =
-        lastCompletedToolIndex !== -1 && i > lastCompletedToolIndex;
+      const hasThinkingMarker = findTerminalMarker(block.thinking) !== -1;
       const shouldDropThinking =
         hasThinkingMarker ||
-        (isTimestampExcluded &&
-          isInterruptedStop &&
-          (lastCompletedToolIndex === -1 || isTrailingAfterCompletedTool));
+        (isExcludedInterruption &&
+          prefixLength === undefined &&
+          (targetContentIndex === undefined
+            ? i > lastCompletedToolIndex
+            : i === targetContentIndex));
       if (shouldDropThinking) {
         modified = true;
         continue;
@@ -79,18 +93,15 @@ function sanitizeAssistantMessage(
     }
 
     if (block.type === "text") {
-      const markerIdx = block.text.indexOf(LOOP_RECOVERY_TRUNCATION_MARKER);
-      if (cleanOutputPrefixLength !== undefined && cleanOutputPrefixLength < block.text.length) {
+      const markerIdx = findTerminalMarker(block.text);
+      const prefixEnd =
+        singleLegacyOutput || i === targetContentIndex
+          ? (prefixLength ?? block.text.length)
+          : block.text.length;
+      const cleanEnd = Math.min(prefixEnd, markerIdx === -1 ? block.text.length : markerIdx);
+      if (cleanEnd < block.text.length) {
         modified = true;
-        const cleanPrefix = block.text.slice(0, cleanOutputPrefixLength).trimEnd();
-        if (cleanPrefix.length > 0) {
-          nextContent.push({ type: "text", text: cleanPrefix });
-        }
-        continue;
-      }
-      if (markerIdx !== -1) {
-        modified = true;
-        const cleanPrefix = block.text.slice(0, markerIdx).trimEnd();
+        const cleanPrefix = block.text.slice(0, cleanEnd).trimEnd();
         if (cleanPrefix.length > 0) {
           nextContent.push({ type: "text", text: cleanPrefix });
         }
@@ -135,38 +146,17 @@ export function sanitizeLoopContextMessages(input: {
 }): ContextSanitizationResult {
   const excludedTimestamps = new Set(input.exclusionState.excludedAssistantTimestamps);
   const outputPrefixLengths = input.exclusionState.outputPrefixLengths ?? {};
-  const completedToolCallIds = new Set<string>();
-  const abortedLengthToolCallIds = new Set<string>();
-
-  for (const message of input.messages) {
-    if (message.role === "assistant" && message.stopReason === "length") {
-      for (const block of message.content) {
-        if (block.type === "toolCall") {
-          abortedLengthToolCallIds.add(block.id);
-        }
-      }
-    }
-    if (message.role === "toolResult" && !message.isError) {
-      completedToolCallIds.add(message.toolCallId);
-    }
-  }
-
-  for (const message of input.messages) {
-    if (
-      message.role === "toolResult" &&
-      message.isError &&
-      !abortedLengthToolCallIds.has(message.toolCallId)
-    ) {
-      completedToolCallIds.add(message.toolCallId);
-    }
-  }
 
   let changed = false;
   let excludedCount = 0;
   const droppedToolCallIds = new Set<string>();
   const output: AgentMessage[] = [];
 
-  for (const message of input.messages) {
+  for (const [index, message] of input.messages.entries()) {
+    if (message.role === "assistant" || message.role === "user") {
+      droppedToolCallIds.clear();
+    }
+
     if (message.role === "custom" && input.config.context.removeRecoveryMessages) {
       if (message.customType === "loop-recovery") {
         const attemptId = extractAttemptId(message.details);
@@ -181,13 +171,23 @@ export function sanitizeLoopContextMessages(input: {
     }
 
     if (message.role === "assistant" && input.config.context.removeLoopMessages) {
+      const completedToolCallIds = new Set<string>();
+      for (let nextIndex = index + 1; nextIndex < input.messages.length; nextIndex += 1) {
+        const next = input.messages[nextIndex];
+        if (!next || next.role === "assistant" || next.role === "user") break;
+        if (next.role === "toolResult" && (!next.isError || message.stopReason !== "length")) {
+          completedToolCallIds.add(next.toolCallId);
+        }
+      }
+
       const prefixLength = outputPrefixLengths[String(message.timestamp)];
       const result = sanitizeAssistantMessage(
         message,
         excludedTimestamps.has(message.timestamp),
-        typeof prefixLength === "number" && Number.isFinite(prefixLength) && prefixLength >= 0
+        typeof prefixLength === "number" && Number.isSafeInteger(prefixLength) && prefixLength >= 0
           ? prefixLength
           : undefined,
+        input.exclusionState.targetContentIndices?.[message.timestamp],
         completedToolCallIds,
       );
       if (result.changed) {

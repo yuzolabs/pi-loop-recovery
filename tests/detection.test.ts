@@ -34,6 +34,44 @@ function makeToolCallAssistantMessage(name: string, args: JsonObject): Assistant
 }
 
 describe("Standalone loop detection engine", () => {
+  it.each([
+    { toolName: "bash", shellArgs: { command: "pwd" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "git status 2>/dev/null" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "env CI=1 git status" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "sed -n 1,10p f" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "sed -n '2p' f" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "env CI=1 bun test" }, expected: "allow" },
+    { toolName: "bash", shellArgs: { command: "git diff --check" }, expected: "allow" },
+    { toolName: "bash", shellArgs: { command: "sed -i 's/a/b/' f" }, expected: "allow" },
+    { toolName: "powershell", shellArgs: { command: "Get-Location" }, expected: "block" },
+    { toolName: "bash", shellArgs: { command: " \t" }, expected: "block" },
+    { toolName: "powershell", shellArgs: {}, expected: "block" },
+    { toolName: "bash", shellArgs: { command: "bun run test" }, expected: "allow" },
+    { toolName: "powershell", shellArgs: { command: "npm test" }, expected: "allow" },
+  ])("expects $expected for a write after $toolName with $shellArgs", (testCase) => {
+    const { toolName, shellArgs, expected } = testCase;
+    const engine = createLoopDetectionEngine();
+    const limits = { maxWriteSamePathConsecutive: 3, maxSameFileReads: 8 };
+    const path = "src/example.ts";
+    for (const value of [1, 2]) {
+      const args = { path, content: `export const value = ${value};` };
+      expect(engine.inspectPreToolCall({ toolName: "write", args, ...limits })).toEqual({
+        block: false,
+      });
+      engine.recordCompletedToolCall("write", args);
+    }
+    engine.recordCompletedToolCall(toolName, shellArgs);
+
+    const nextWrite = engine.inspectPreToolCall({
+      toolName: "write",
+      args: { path, content: "export const value = 3;" },
+      ...limits,
+    });
+    expect(nextWrite).toMatchObject(
+      expected === "block" ? { block: true, kind: "write_churn_loop" } : { block: false },
+    );
+  });
+
   it("detects exact repeating tails and preserves the clean prefix offset", () => {
     const prefix = "Step one completed.\n";
     const unit = "Repeating analytical block that cycles across the stream output. ";
@@ -133,6 +171,27 @@ describe("Standalone loop detection engine", () => {
     expect(parseExternalDetectionPayload({ ...base, kind: "invalid" })).toBeNull();
     expect(parseExternalDetectionPayload({ ...base, sessionId: "" })).toBeNull();
     expect(parseExternalDetectionPayload({ ...base, turnIndex: -1 })).toBeNull();
+  });
+
+  it.each([
+    [1.5, null],
+    [-1, null],
+    [Number.MAX_SAFE_INTEGER + 1, null],
+    [Number.POSITIVE_INFINITY, null],
+    ["2", null],
+    [0, 0],
+    [2, 2],
+  ])("parses the external output prefix %s as %s", (cleanPrefixLength, expected) => {
+    const result = parseExternalDetectionPayload({
+      kind: "output_repeat",
+      timestamp: "2026-12-21T12:00:00.000Z",
+      sessionId: "reg-session",
+      turnIndex: 1,
+      consecutiveLoops: 1,
+      cleanPrefixLength,
+    });
+
+    expect(result?.cleanPrefixLength).toBe(expected);
   });
 
   it("ignores shared 3-line idioms across sibling switch cases, class methods, and interpolations", () => {
@@ -376,6 +435,29 @@ describe("Standalone loop detection engine", () => {
       intervalChars: 128,
     });
     expect(dupHunkHit?.kind).toBe("tool_argument_loop");
+  });
+
+  it.each([8, 12])("blocks the write at the configured same-path limit of %i", (limit) => {
+    const engine = createLoopDetectionEngine();
+    const inspectWrite = (content: string) =>
+      engine.inspectPreToolCall({
+        toolName: "write",
+        args: { path: "src/churn.ts", content },
+        maxWriteSamePathConsecutive: limit,
+        maxSameFileReads: 8,
+      });
+
+    for (let step = 1; step < limit; step += 1) {
+      const content = `export const step = ${step};\n`;
+      expect(inspectWrite(content)).toEqual({ block: false });
+      engine.recordCompletedToolCall("write", { path: "src/churn.ts", content });
+    }
+
+    expect(inspectWrite(`export const step = ${limit};\n`)).toMatchObject({
+      block: true,
+      kind: "write_churn_loop",
+      summary: "consecutive-write-limit",
+    });
   });
 
   it("ignores structured Markdown PR summaries and tables while catching DSML anchor loops", () => {

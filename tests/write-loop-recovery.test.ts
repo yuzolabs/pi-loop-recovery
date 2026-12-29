@@ -131,7 +131,7 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
     expect(thinkingLen).toBeLessThan(2_000);
   });
 
-  it("blocks a single-chunk looping write payload in tool_call with zero disk writes", async () => {
+  it("omits a single-chunk looping write from recovery without executing it", async () => {
     const executeSpy = vi.fn(async () => ({
       content: [{ type: "text" as const, text: "should not run" }],
       details: undefined,
@@ -165,8 +165,44 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
 
     expect(executeSpy).not.toHaveBeenCalled();
     expect(harness.providerRequests).toHaveLength(2);
-    const secondWire = extractWireText(harness.providerRequests[1]?.messages ?? []);
+    const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
     expect(secondWire).toContain("Do not write the entire file in one large write call.");
+    expect(secondWire).not.toContain("await second.stop();");
+    expect(secondWire).not.toContain("single-chunk-write");
+  });
+
+  it("counts a successful write that reuses an interrupted tool ID on the next turn", async () => {
+    const execute = vi.fn(async () => ({
+      content: [{ type: "text" as const, text: "Updated." }],
+      details: undefined,
+    }));
+    harness = await createPiSessionHarness({
+      customTools: [createWriteTool(execute)],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: { recovery: { delayMs: 0, maxConsecutiveAttempts: 1 } },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        if (callNumber === 3) return { kind: "semantic-loop" };
+        if (callNumber > 3) return { kind: "text", text: "Done." };
+        return {
+          kind: "tool-call",
+          toolName: "write",
+          toolCallId: "write-1",
+          args: {
+            path: "src/test.ts",
+            content: callNumber === 1 ? "export const invalidRepeatedLine = 1;\n".repeat(16) : "ok",
+          },
+        };
+      },
+    });
+
+    await harness.session.prompt("Write the file, then continue");
+    await harness.waitForSettledIdle();
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(harness.providerRequests).toHaveLength(4);
   });
 
   it("downgrades repeated writes to the same path and blocks unverified write churn", async () => {
@@ -267,7 +303,7 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
     expect(fourthWire).toContain("Do not write the entire file in one large write call.");
   });
 
-  it("cleans stopReason=length truncated write calls and auto-resumes", async () => {
+  it.each([1, 16])("cleans a length-truncated write of %i lines and resumes", async (lines) => {
     const executeSpy = vi.fn(async () => ({
       content: [{ type: "text" as const, text: "should not run" }],
       details: undefined,
@@ -286,7 +322,8 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
           ? {
               kind: "truncated-length-write",
               path: "src/huge.ts",
-              content: "export const partialValue = 'TRUNCATED_SENTINEL';\n",
+              content: "export const partialValue = 'TRUNCATED_SENTINEL';\n".repeat(lines),
+              toolCallId: "truncated-write",
             }
           : { kind: "text", text: "Recovered after length truncation." },
     });
@@ -296,7 +333,9 @@ describe("Standalone write-tool and numbered-code loop recovery", () => {
 
     expect(harness.providerRequests).toHaveLength(2);
     const secondWire = JSON.stringify(harness.providerRequests[1]?.messages ?? []);
+    expect(executeSpy).not.toHaveBeenCalled();
     expect(secondWire).not.toContain("TRUNCATED_SENTINEL");
+    expect(secondWire).not.toContain("truncated-write");
     expect(secondWire).toContain("Do not write the entire file in one large write call.");
   });
 

@@ -25,6 +25,7 @@ import {
   createRecoveryAttemptId,
   type DetectedLoopEvent,
   type EffectiveRecoveryConfig,
+  type FallbackMode,
   type FallbackTarget,
   type LoopRecoveryStateEntryData,
   type ModelDescriptor,
@@ -34,6 +35,7 @@ import {
   type RecoveryHistoryRecord,
   type RecoveryMachineState,
   type RetryBudgetState,
+  type TurnProgressKind,
   toSessionId,
 } from "./recovery-domain.ts";
 import {
@@ -45,6 +47,7 @@ import {
   resetTaskRetryBudget,
 } from "./recovery-progress-tracker.ts";
 import {
+  applyHistoryProgressUpdate,
   formatCircuitBreakerNotice,
   formatDoctorReport,
   formatHistoryReport,
@@ -146,7 +149,7 @@ export function registerLoopRecoveryExtension(
   let activeUiPromptCount = 0;
   let currentTurnHasStrongProgress = false;
   let enabledExplicit = false;
-  let fallbackUnavailableInTask = false;
+  let fallbackUnavailableInTask: false | "no-progress" | "switch-failed" = false;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeTerminalInput: (() => void) | undefined;
   let latestContext: ExtensionContext | undefined;
@@ -160,8 +163,14 @@ export function registerLoopRecoveryExtension(
   };
   let sessionOverrides: PartialLoopRecoveryConfig = options.configOverrides ?? {};
 
-  let originalModel: Model<Api> | undefined;
-  let fallbackActive = false;
+  let activeFallback:
+    | {
+        mode: FallbackMode;
+        originalModel: Model<Api> | undefined;
+        target: FallbackTarget;
+        clampedLevel: ThinkingLevel | undefined;
+      }
+    | undefined;
   let originalThinkingLevel: ThinkingLevel | undefined;
   let thinkingSteppedDown = false;
 
@@ -243,6 +252,7 @@ export function registerLoopRecoveryExtension(
         excludedAssistantTimestamps: [...exclusionState.excludedAssistantTimestamps],
         excludedRecoveryAttemptIds: [...exclusionState.excludedRecoveryAttemptIds],
         outputPrefixLengths: { ...(exclusionState.outputPrefixLengths ?? {}) },
+        targetContentIndices: { ...exclusionState.targetContentIndices },
       },
       budget: {
         consecutiveAttempts: budget.consecutiveAttempts,
@@ -251,9 +261,16 @@ export function registerLoopRecoveryExtension(
       },
       handledDetectionKeys: [...handledDetectionKeys],
       suspendedReason,
+      hasUncertainSideEffects,
       lastCompletedAction,
     };
     pi.appendEntry(LOOP_RECOVERY_STATE_ENTRY_TYPE, data);
+  };
+
+  const applyBudgetProgress = (ctx: ExtensionContext, progress: TurnProgressKind) => {
+    const previousConsecutiveAttempts = budget.consecutiveAttempts;
+    budget = applyProgressToBudget(budget, progress);
+    if (budget.consecutiveAttempts !== previousConsecutiveAttempts) persistState(ctx);
   };
 
   const recordHistory = (
@@ -359,59 +376,65 @@ export function registerLoopRecoveryExtension(
     }
   };
 
-  const restoreModelAndThinkingIfNeeded = async (
-    ctx: ExtensionContext,
-    eventAborted: boolean,
-  ): Promise<void> => {
-    const cfg = getEffectiveConfig(ctx);
-    if (fallbackActive && originalModel !== undefined) {
-      const mode = cfg.fallback.mode;
-      const shouldRestore =
-        mode === "once"
-          ? true
-          : mode === "until-progress"
-            ? currentTurnHasStrongProgress
-            : mode === "until-complete"
-              ? !eventAborted && inFlightToolCalls.size === 0
-              : false;
-      if (shouldRestore) {
-        const restoreTarget = originalModel;
-        try {
-          const restored = await pi.setModel(restoreTarget);
-          if (restored) {
-            fallbackActive = false;
-            originalModel = undefined;
-          } else {
-            notify(
-              ctx,
-              `loop-recovery: failed to restore original model ${restoreTarget.provider}/${restoreTarget.id}`,
-              "warning",
-            );
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          notify(
-            ctx,
-            `loop-recovery: error restoring original model ${restoreTarget.provider}/${restoreTarget.id}: ${message}`,
-            "warning",
-          );
-        }
-      }
+  const inheritsThinkingLevel = (model: Model<Api>): boolean => {
+    const settings = pi.getSettings();
+    return (
+      settings.defaultThinkingLevel === undefined &&
+      settings.modelThinkingLevels?.[`${model.provider}/${model.id}`] === undefined
+    );
+  };
+
+  const restoreOriginalModel = async (ctx: ExtensionContext): Promise<void> => {
+    if (!activeFallback) return;
+    const { originalModel: restoreTarget, target, clampedLevel } = activeFallback;
+    if (
+      !restoreTarget ||
+      ctx.model?.provider !== target.provider ||
+      ctx.model.id !== target.modelId
+    ) {
+      activeFallback = undefined;
+      return;
     }
 
-    if (
-      thinkingSteppedDown &&
-      originalThinkingLevel !== undefined &&
-      currentTurnHasStrongProgress
-    ) {
-      const restoreLevel = originalThinkingLevel;
-      thinkingSteppedDown = false;
-      originalThinkingLevel = undefined;
-      pi.setThinkingLevel(restoreLevel);
+    try {
+      const beforeRestore = ctx.sessionManager.getLeafId();
+      const generation = activeGeneration;
+      const restoreLevel = clampedLevel !== undefined && inheritsThinkingLevel(restoreTarget);
+      const restored = await pi.setModel(restoreTarget);
+      if (generation !== activeGeneration) return;
+      if (restored) {
+        activeFallback = undefined;
+        if (!restoreLevel) return;
+        const leaf = ctx.sessionManager.getLeafEntry();
+        if (
+          leaf?.type === "model_change" &&
+          leaf.parentId === beforeRestore &&
+          ctx.model?.provider === restoreTarget.provider &&
+          ctx.model.id === restoreTarget.id &&
+          pi.getThinkingLevel() === "off" &&
+          inheritsThinkingLevel(restoreTarget)
+        ) {
+          pi.setThinkingLevel(clampedLevel);
+        }
+      } else {
+        notify(
+          ctx,
+          `loop-recovery: failed to restore original model ${restoreTarget.provider}/${restoreTarget.id}`,
+          "warning",
+        );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(
+        ctx,
+        `loop-recovery: error restoring original model ${restoreTarget.provider}/${restoreTarget.id}: ${message}`,
+        "warning",
+      );
     }
   };
 
   const restoreFromSessionBranch = (ctx: ExtensionContext) => {
+    sessionOverrides = options.configOverrides ?? {};
     exclusionState = createEmptyExclusionState();
     budget = createInitialRetryBudget();
     handledDetectionKeys = new Set();
@@ -421,8 +444,15 @@ export function registerLoopRecoveryExtension(
     lastCompletedAction = null;
 
     let restoredState: LoopRecoveryStateEntryData | null = null;
-    const progressUpdates: HistoryProgressUpdate[] = [];
     for (const entry of ctx.sessionManager.getBranch()) {
+      if (
+        entry.type === "message" &&
+        entry.message.role === "user" &&
+        restoredState?.hasUncertainSideEffects
+      ) {
+        restoredState.hasUncertainSideEffects = false;
+        restoredState.suspendedReason = null;
+      }
       if (entry.type !== "custom") continue;
       if (entry.customType === LOOP_RECOVERY_STATE_ENTRY_TYPE) {
         const parsed = parsePersistedRecoveryState(entry.data);
@@ -437,25 +467,12 @@ export function registerLoopRecoveryExtension(
       } else if (entry.customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE) {
         const parsed = parsePersistedHistoryProgressUpdate(entry.data);
         if (parsed !== null) {
-          progressUpdates.push(parsed);
-        }
-      }
-    }
-    for (const update of progressUpdates) {
-      for (let i = historyRecords.length - 1; i >= 0; i -= 1) {
-        const record = historyRecords[i];
-        if (
-          record !== undefined &&
-          record.timestamp === update.recordTimestamp &&
-          record.sessionId === update.sessionId &&
-          record.attemptNumber === update.attemptNumber
-        ) {
-          record.progressed = update.progressed;
-          break;
+          applyHistoryProgressUpdate(historyRecords, parsed);
         }
       }
     }
 
+    hasUncertainSideEffects = restoredState?.hasUncertainSideEffects ?? false;
     if (restoredState !== null) {
       exclusionState = restoredState.exclusionState;
       budget = restoredState.budget;
@@ -482,6 +499,9 @@ export function registerLoopRecoveryExtension(
       enabledExplicit = false;
       machineState = { kind: "idle" };
     }
+
+    const cfg = getEffectiveConfig(ctx);
+    setStatus(ctx, cfg.enabled ? "loop-recovery: ready" : "loop-recovery: off");
   };
 
   const detachTerminalListener = () => {
@@ -489,14 +509,21 @@ export function registerLoopRecoveryExtension(
     unsubscribeTerminalInput = undefined;
   };
 
-  const recordAbortedAssistantExclusion = (timestamp: number, cleanPrefixLength: number | null) => {
+  const recordAbortedAssistantExclusion = (timestamp: number, detection: DetectedLoopEvent) => {
     if (!exclusionState.excludedAssistantTimestamps.includes(timestamp)) {
       exclusionState.excludedAssistantTimestamps.push(timestamp);
     }
-    if (cleanPrefixLength !== null) {
-      const prefixMap = exclusionState.outputPrefixLengths ?? {};
-      prefixMap[String(timestamp)] = cleanPrefixLength;
-      exclusionState.outputPrefixLengths = prefixMap;
+    const timestampKey = String(timestamp);
+    if (
+      (detection.kind === "output_repeat" || detection.kind === "output_cycle") &&
+      detection.cleanPrefixLength !== null
+    ) {
+      exclusionState.outputPrefixLengths ??= {};
+      exclusionState.outputPrefixLengths[timestampKey] = detection.cleanPrefixLength;
+    }
+    if (detection.targetContentIndex !== null) {
+      exclusionState.targetContentIndices ??= {};
+      exclusionState.targetContentIndices[timestampKey] = detection.targetContentIndex;
     }
     if (
       lastRecoveryAttemptId !== null &&
@@ -545,7 +572,7 @@ export function registerLoopRecoveryExtension(
     );
   };
 
-  const ingestDetection = (detection: DetectedLoopEvent) => {
+  const ingestDetection = (detection: DetectedLoopEvent, abortedAssistantTimestamp?: number) => {
     const currentSessionId = latestContext?.sessionManager.getSessionId();
     if (currentSessionId !== undefined && detection.sessionId !== currentSessionId) return;
 
@@ -576,17 +603,13 @@ export function registerLoopRecoveryExtension(
     }
 
     if (lastAbortedAssistantTimestamp !== undefined) {
-      const prefix =
-        detection.kind === "output_repeat" || detection.kind === "output_cycle"
-          ? detection.cleanPrefixLength
-          : null;
-      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, prefix);
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, detection);
     }
 
     machineState = {
       kind: "detected",
       detection,
-      abortedAssistantTimestamp: lastAbortedAssistantTimestamp,
+      abortedAssistantTimestamp,
       detectedAtMs: nowMs(),
     };
     setStatus(latestContext, `Loop detected (${detection.kind}) · Preparing recovery`);
@@ -595,7 +618,7 @@ export function registerLoopRecoveryExtension(
   const canStillExecuteRecovery = (
     targetCtx: ExtensionContext,
     waiting: Extract<RecoveryMachineState, { kind: "waiting" }>,
-    allowModelChangeLeaf = false,
+    thinkingLevelBeforeSwitch?: ThinkingLevel,
   ):
     | { ok: true; cfg: EffectiveRecoveryConfig }
     | { ok: false; outcome?: RecoveryHistoryOutcome } => {
@@ -613,18 +636,40 @@ export function registerLoopRecoveryExtension(
     if (targetCtx.sessionManager.getSessionId() !== waiting.detection.sessionId) {
       return { ok: false, outcome: "skipped-session-changed" };
     }
-    const leafId = targetCtx.sessionManager.getLeafId();
-    const leafMatchesModelSwitch =
-      allowModelChangeLeaf &&
-      waiting.fallbackTarget !== undefined &&
-      targetCtx.sessionManager.getBranch().at(-1)?.type === "model_change" &&
-      targetCtx.model?.provider === waiting.fallbackTarget.provider &&
-      targetCtx.model?.id === waiting.fallbackTarget.modelId;
-    if (
-      (leafId !== waiting.settledLeafId && !leafMatchesModelSwitch) ||
-      runSequence !== waiting.runSequence ||
-      !targetCtx.isIdle()
-    ) {
+    const { sessionManager } = targetCtx;
+    if (thinkingLevelBeforeSwitch !== undefined) {
+      const target = waiting.fallbackTarget;
+      if (
+        target === undefined ||
+        targetCtx.model?.provider !== target.provider ||
+        targetCtx.model.id !== target.modelId
+      ) {
+        return { ok: false, outcome: "skipped-existing-resume" };
+      }
+      const entries = sessionManager.getEntries();
+      const last = entries.at(-1);
+      const thinkingLevel = pi.getThinkingLevel();
+      const thinkingChanged = thinkingLevel !== thinkingLevelBeforeSwitch;
+      const modelChange = entries.at(thinkingChanged ? -2 : -1);
+      const beforeSwitch = entries.at(thinkingChanged ? -3 : -2);
+      if (
+        last?.id !== sessionManager.getLeafId() ||
+        (beforeSwitch?.id ?? null) !== waiting.settledLeafId ||
+        modelChange?.type !== "model_change" ||
+        modelChange.parentId !== waiting.settledLeafId ||
+        modelChange.provider !== target.provider ||
+        modelChange.modelId !== target.modelId ||
+        (thinkingChanged &&
+          (last.type !== "thinking_level_change" ||
+            last.parentId !== modelChange.id ||
+            last.thinkingLevel !== thinkingLevel))
+      ) {
+        return { ok: false, outcome: "skipped-existing-resume" };
+      }
+    } else if (sessionManager.getLeafId() !== waiting.settledLeafId) {
+      return { ok: false, outcome: "skipped-existing-resume" };
+    }
+    if (runSequence !== waiting.runSequence || !targetCtx.isIdle()) {
       return { ok: false, outcome: "skipped-existing-resume" };
     }
     if (userCancelled) {
@@ -653,28 +698,35 @@ export function registerLoopRecoveryExtension(
     const cfg = initialCheck.cfg;
 
     let fallbackUsed = false;
-    let previousModelBeforeSwitch: Model<Api> | undefined;
     if (waiting.fallbackTarget !== undefined) {
+      const previousThinkingLevel = pi.getThinkingLevel();
       if (isModelAllowedByScope(targetCtx, waiting.fallbackTarget)) {
         const targetModel = targetCtx.modelRegistry.find(
           waiting.fallbackTarget.provider,
           waiting.fallbackTarget.modelId,
         );
         if (targetModel !== undefined) {
-          previousModelBeforeSwitch = targetCtx.model;
-          originalModel = previousModelBeforeSwitch;
+          const originalModel = targetCtx.model;
+          const clampedLevel =
+            targetModel.reasoning === false &&
+            previousThinkingLevel !== "off" &&
+            originalModel &&
+            inheritsThinkingLevel(originalModel)
+              ? previousThinkingLevel
+              : undefined;
           try {
             const switched = await pi.setModel(targetModel);
             if (switched) {
-              fallbackActive = true;
+              if (activeGeneration !== waiting.generation) return;
+              activeFallback = {
+                mode: cfg.fallback.mode,
+                originalModel,
+                target: waiting.fallbackTarget,
+                clampedLevel,
+              };
               fallbackUsed = true;
-            } else {
-              originalModel = undefined;
-              fallbackUnavailableInTask = true;
             }
           } catch (error) {
-            originalModel = undefined;
-            fallbackUnavailableInTask = true;
             const message = error instanceof Error ? error.message : String(error);
             notify(
               targetCtx,
@@ -683,7 +735,6 @@ export function registerLoopRecoveryExtension(
             );
           }
         } else {
-          fallbackUnavailableInTask = true;
           notify(
             targetCtx,
             `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} not found`,
@@ -691,7 +742,6 @@ export function registerLoopRecoveryExtension(
           );
         }
       } else {
-        fallbackUnavailableInTask = true;
         notify(
           targetCtx,
           `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} is outside scoped models`,
@@ -699,17 +749,14 @@ export function registerLoopRecoveryExtension(
         );
       }
 
-      const postSwitchCheck = canStillExecuteRecovery(targetCtx, waiting, fallbackUsed);
+      if (!fallbackUsed) fallbackUnavailableInTask = "switch-failed";
+      const postSwitchCheck = canStillExecuteRecovery(
+        targetCtx,
+        waiting,
+        fallbackUsed ? previousThinkingLevel : undefined,
+      );
       if (!postSwitchCheck.ok) {
-        if (fallbackUsed && previousModelBeforeSwitch !== undefined) {
-          fallbackActive = false;
-          originalModel = undefined;
-          try {
-            await pi.setModel(previousModelBeforeSwitch);
-          } catch {
-            void 0;
-          }
-        }
+        if (fallbackUsed) await restoreOriginalModel(targetCtx);
         if (postSwitchCheck.outcome !== undefined) {
           cancelPendingRecovery(targetCtx, postSwitchCheck.outcome, false);
         }
@@ -801,11 +848,9 @@ export function registerLoopRecoveryExtension(
     lastExcludedMessageCount = 0;
     lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
-    hasUncertainSideEffects = false;
     activeUiPromptCount = 0;
     currentTurnHasStrongProgress = false;
-    originalModel = undefined;
-    fallbackActive = false;
+    activeFallback = undefined;
     fallbackUnavailableInTask = false;
     originalThinkingLevel = undefined;
     thinkingSteppedDown = false;
@@ -814,7 +859,6 @@ export function registerLoopRecoveryExtension(
       cwd: ctx.cwd,
       projectTrusted: ctx.isProjectTrusted(),
     });
-    sessionOverrides = options.configOverrides ?? {};
     restoreFromSessionBranch(ctx);
 
     if (ctx.mode === "tui" && ctx.hasUI) {
@@ -825,9 +869,6 @@ export function registerLoopRecoveryExtension(
         return undefined;
       });
     }
-
-    const cfg = getEffectiveConfig(ctx);
-    setStatus(ctx, cfg.enabled ? "loop-recovery: ready" : "loop-recovery: off");
   });
 
   pi.on("session_before_switch", (_event, ctx) => {
@@ -848,8 +889,13 @@ export function registerLoopRecoveryExtension(
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
+  pi.on("model_select", () => {
+    activeFallback = undefined;
+  });
+
   pi.on("session_tree", (_event, ctx) => {
     latestContext = ctx;
+    activeFallback = undefined;
     detector.resetTask();
     pendingResumedRecord = null;
     activeAttemptId = null;
@@ -857,7 +903,6 @@ export function registerLoopRecoveryExtension(
     lastExcludedMessageCount = 0;
     lastAbortedAssistantTimestamp = undefined;
     userCancelled = false;
-    hasUncertainSideEffects = false;
     inFlightToolCalls.clear();
     blockedToolCallIds.clear();
     toolCallMeta.clear();
@@ -907,18 +952,21 @@ export function registerLoopRecoveryExtension(
       }
       markPendingResumedProgress(ctx, false);
       detector.resetTask();
+      const hadTaskAttempts = budget.taskAttempts > 0;
       budget = resetTaskRetryBudget(budget, nowMs());
       progressSnapshot = createEmptyProgressTracker();
       userCancelled = false;
-      hasUncertainSideEffects = false;
       fallbackUnavailableInTask = false;
       inFlightToolCalls.clear();
-      blockedToolCallIds.clear();
       toolCallMeta.clear();
       lastCompletedAction = null;
       suspendedReason = null;
       activeAttemptId = null;
       lastRecoveryAttemptId = null;
+      if (hasUncertainSideEffects || hadTaskAttempts) {
+        hasUncertainSideEffects = false;
+        persistState(ctx);
+      }
     } else if (event.message.customType !== LOOP_RECOVERY_MESSAGE_TYPE) {
       if (machineState.kind === "waiting" || machineState.kind === "detected") {
         cancelPendingRecovery(ctx, "skipped-existing-resume", false);
@@ -937,6 +985,7 @@ export function registerLoopRecoveryExtension(
   pi.on("turn_start", (event, ctx) => {
     latestContext = ctx;
     currentTurnIndex = event.turnIndex;
+    blockedToolCallIds.clear();
     currentTurnHasStrongProgress = false;
     lastAbortedAssistantTimestamp = undefined;
     detector.resetStream();
@@ -974,7 +1023,7 @@ export function registerLoopRecoveryExtension(
     }
 
     const detection = buildDetectedEvent(ctx, hit);
-    ingestDetection(detection);
+    ingestDetection(detection, event.message.timestamp);
     ctx.abort();
   });
 
@@ -1066,7 +1115,7 @@ export function registerLoopRecoveryExtension(
       snapshot: progressSnapshot,
     });
     progressSnapshot = classified.nextSnapshot;
-    budget = applyProgressToBudget(budget, classified.progress);
+    applyBudgetProgress(ctx, classified.progress);
 
     if (classified.progress === "strong") {
       currentTurnHasStrongProgress = true;
@@ -1079,36 +1128,32 @@ export function registerLoopRecoveryExtension(
     latestContext = ctx;
     if (event.message.role !== "assistant") return;
 
-    if (
-      event.message.stopReason === "error" ||
-      event.message.stopReason === "aborted" ||
-      event.message.stopReason === "length"
-    ) {
+    const { stopReason, timestamp } = event.message;
+    const finishedAfterStreamAbort =
+      (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") &&
+      machineState.kind === "detected" &&
+      machineState.abortedAssistantTimestamp === timestamp;
+    const aborted = stopReason === "aborted" || finishedAfterStreamAbort;
+    if (stopReason === "error" || aborted || stopReason === "length") {
       markPendingResumedProgress(ctx, false);
     }
 
-    if (event.message.stopReason === "error") {
+    if (stopReason === "error") {
       if (machineState.kind === "detected" || machineState.kind === "waiting") {
         cancelPendingRecovery(ctx, "cancelled", false);
       }
       return;
     }
 
-    if (event.message.stopReason === "aborted") {
-      lastAbortedAssistantTimestamp = event.message.timestamp;
+    if (aborted) {
+      lastAbortedAssistantTimestamp = timestamp;
       if (machineState.kind === "detected") {
-        const prefix =
-          machineState.detection.kind === "output_repeat" ||
-          machineState.detection.kind === "output_cycle"
-            ? machineState.detection.cleanPrefixLength
-            : null;
-        recordAbortedAssistantExclusion(event.message.timestamp, prefix);
-        machineState = {
-          ...machineState,
-          abortedAssistantTimestamp: event.message.timestamp,
-        };
+        recordAbortedAssistantExclusion(timestamp, machineState.detection);
+        machineState = { ...machineState, abortedAssistantTimestamp: timestamp };
       }
-      return;
+      return finishedAfterStreamAbort
+        ? { message: { ...event.message, stopReason: "aborted" } }
+        : undefined;
     }
 
     const cfg = getEffectiveConfig(ctx);
@@ -1125,7 +1170,7 @@ export function registerLoopRecoveryExtension(
               blockedToolCallIds.add(block.id);
             }
           }
-          recordAbortedAssistantExclusion(event.message.timestamp, null);
+          recordAbortedAssistantExclusion(event.message.timestamp, detection);
           ingestDetection(detection);
           ctx.abort();
           if (hit.kind === "reasoning_stagnation") {
@@ -1142,7 +1187,7 @@ export function registerLoopRecoveryExtension(
       const hasToolCall = event.message.content.some((block) => block.type === "toolCall");
       if (!hasToolCall) {
         detector.resetConsecutiveLoopCount();
-        budget = applyProgressToBudget(budget, "candidate-complete");
+        applyBudgetProgress(ctx, "candidate-complete");
         currentTurnHasStrongProgress = true;
         markPendingResumedProgress(ctx, true);
       }
@@ -1166,6 +1211,18 @@ export function registerLoopRecoveryExtension(
     return { messages: result.messages };
   });
 
+  pi.on("turn_end", async (_event, ctx) => {
+    const mode = activeFallback?.mode;
+    if (currentTurnHasStrongProgress && fallbackUnavailableInTask === "no-progress") {
+      fallbackUnavailableInTask = false;
+    } else if (mode === "once" && !currentTurnHasStrongProgress) {
+      fallbackUnavailableInTask = "no-progress";
+    }
+    if (mode === "once" || (mode === "until-progress" && currentTurnHasStrongProgress)) {
+      await restoreOriginalModel(ctx);
+    }
+  });
+
   pi.on("agent_settled", async (event, ctx) => {
     latestContext = ctx;
 
@@ -1173,8 +1230,26 @@ export function registerLoopRecoveryExtension(
       hasUncertainSideEffects = true;
     }
 
+    if (hasUncertainSideEffects) persistState(ctx);
+
     if (machineState.kind !== "detected") {
-      await restoreModelAndThinkingIfNeeded(ctx, event.aborted);
+      if (
+        activeFallback?.mode === "until-complete" &&
+        !event.aborted &&
+        inFlightToolCalls.size === 0
+      ) {
+        await restoreOriginalModel(ctx);
+      }
+      if (
+        thinkingSteppedDown &&
+        originalThinkingLevel !== undefined &&
+        currentTurnHasStrongProgress
+      ) {
+        const restoreLevel = originalThinkingLevel;
+        thinkingSteppedDown = false;
+        originalThinkingLevel = undefined;
+        pi.setThinkingLevel(restoreLevel);
+      }
       if (machineState.kind === "recovering" || machineState.kind === "monitoring") {
         machineState = { kind: "idle" };
         activeAttemptId = null;
@@ -1206,11 +1281,7 @@ export function registerLoopRecoveryExtension(
       lastAbortedAssistantTimestamp !== undefined &&
       machineState.kind === "detected"
     ) {
-      const prefix =
-        detection.kind === "output_repeat" || detection.kind === "output_cycle"
-          ? detection.cleanPrefixLength
-          : null;
-      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, prefix);
+      recordAbortedAssistantExclusion(lastAbortedAssistantTimestamp, detection);
     }
 
     if (
@@ -1239,7 +1310,7 @@ export function registerLoopRecoveryExtension(
       activeModel: toModelDescriptor(ctx.model),
       currentThinkingLevel: ctx.thinkingLevel,
       hasUncertainSideEffects,
-      fallbackAlreadyActive: fallbackActive || fallbackUnavailableInTask,
+      fallbackAlreadyActive: activeFallback !== undefined || fallbackUnavailableInTask !== false,
       nowMs: nowMs(),
       loopKind: detection.kind,
       loopToolName: detection.toolName ?? undefined,

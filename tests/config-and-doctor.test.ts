@@ -17,9 +17,12 @@ import {
 } from "../src/loop-recovery-config.ts";
 import {
   LOOP_RECOVERY_MESSAGE_TYPE,
+  type LoopRecoveryRuntimeOptions,
   registerLoopRecoveryExtension,
 } from "../src/loop-recovery-runtime.ts";
 import { createPiSessionHarness, type PiSessionHarness } from "./helpers/pi-session-harness.ts";
+
+const NODE_MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 const tempDirs: string[] = [];
 let harness: PiSessionHarness | undefined;
@@ -43,6 +46,7 @@ function createCommandTestRig(options: {
   cwd: string;
   projectTrusted: boolean;
   sessionId?: string;
+  configOverrides?: LoopRecoveryRuntimeOptions["configOverrides"];
 }) {
   const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const commands = new Map<string, RegisteredCommand>();
@@ -129,7 +133,7 @@ function createCommandTestRig(options: {
   };
 
   registerLoopRecoveryExtension(mockPi, {
-    configOverrides: { recovery: { delayMs: 0 } },
+    configOverrides: options.configOverrides ?? { recovery: { delayMs: 0 } },
   });
 
   return {
@@ -235,6 +239,29 @@ describe("Configuration precedence, model wildcards, and trust boundaries", () =
     expect(DEFAULT_LOOP_RECOVERY_CONFIG.fallback.enabled).toBe(false);
   });
 
+  it.each([
+    [0, 0],
+    [500, 500],
+    [NODE_MAX_TIMER_DELAY_MS - 1, NODE_MAX_TIMER_DELAY_MS - 1],
+    [NODE_MAX_TIMER_DELAY_MS, NODE_MAX_TIMER_DELAY_MS],
+    [NODE_MAX_TIMER_DELAY_MS + 1, NODE_MAX_TIMER_DELAY_MS],
+    [1e20, NODE_MAX_TIMER_DELAY_MS],
+    [-1, undefined],
+    [1.5, undefined],
+    ["500", undefined],
+    [null, undefined],
+  ])("loads recovery.delayMs %j from a file as %j", (delayMs, expected) => {
+    const agentDir = makeTempDir("pi-lr-cfg-delay-");
+    writeFileSync(
+      path.join(agentDir, "loop-recovery.json"),
+      JSON.stringify({ recovery: { delayMs } }),
+      "utf8",
+    );
+
+    const bundle = loadLoopRecoveryConfigs({ cwd: agentDir, projectTrusted: false, agentDir });
+    expect(bundle.globalConfig.recovery?.delayMs).toBe(expected);
+  });
+
   it("ignores .pi/loop-recovery.json when the project is untrusted and blocks fallback when trusted", () => {
     const agentDir = makeTempDir("pi-lr-cfg-agent-");
     const cwd = makeTempDir("pi-lr-cfg-cwd-");
@@ -267,6 +294,28 @@ describe("Configuration precedence, model wildcards, and trust boundaries", () =
 });
 
 describe("/loop-recovery commands, diagnostics, and privacy", () => {
+  it.each([
+    ["direct", { recovery: { delayMs: NODE_MAX_TIMER_DELAY_MS + 1 } }],
+    [
+      "model-specific",
+      {
+        recovery: { delayMs: 0 },
+        models: { "fireworks/*flash*": { recovery: { delayMs: NODE_MAX_TIMER_DELAY_MS + 1 } } },
+      },
+    ],
+  ])("caps recovery.delayMs in %s configOverrides", async (_source, configOverrides) => {
+    const rig = createCommandTestRig({
+      cwd: makeTempDir("pi-lr-cmd-delay-"),
+      projectTrusted: false,
+      configOverrides,
+    });
+    await rig.commands.get("loop-recovery")?.handler("config", rig.mockCtx);
+
+    const report = rig.notifications.at(-1)?.message ?? "";
+    const config: unknown = JSON.parse(report.slice(report.indexOf("\n") + 1));
+    expect(config).toMatchObject({ recovery: { delayMs: NODE_MAX_TIMER_DELAY_MS } });
+  });
+
   it("supports all 10 subcommand paths, unknown subcommands, completions, and fallback warnings", async () => {
     const cwd = makeTempDir("pi-lr-cmd-cwd-");
     mkdirSync(path.join(cwd, ".pi"), { recursive: true });

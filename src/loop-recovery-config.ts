@@ -92,6 +92,7 @@ export interface ParsedLoopRecoveryConfigResult {
 }
 
 const MAX_MODEL_OVERRIDE_DEPTH = 4;
+const NODE_MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 export function parseLoopRecoveryConfig(
   raw: unknown,
@@ -147,7 +148,7 @@ export function parseLoopRecoveryConfig(
       recovery.maxAttemptsPerMinute = recoveryRaw["maxAttemptsPerMinute"];
     }
     if (isNonNegativeInt(recoveryRaw["delayMs"])) {
-      recovery.delayMs = recoveryRaw["delayMs"];
+      recovery.delayMs = Math.min(recoveryRaw["delayMs"], NODE_MAX_TIMER_DELAY_MS);
     }
     const strategiesRaw = recoveryRaw["strategies"];
     if (Array.isArray(strategiesRaw)) {
@@ -324,7 +325,10 @@ function mergePartialConfig(
       maxAttemptsPerTask: override.recovery?.maxAttemptsPerTask ?? base.recovery.maxAttemptsPerTask,
       maxAttemptsPerMinute:
         override.recovery?.maxAttemptsPerMinute ?? base.recovery.maxAttemptsPerMinute,
-      delayMs: override.recovery?.delayMs ?? base.recovery.delayMs,
+      delayMs: Math.min(
+        override.recovery?.delayMs ?? base.recovery.delayMs,
+        NODE_MAX_TIMER_DELAY_MS,
+      ),
       strategies: nextStrategies,
       adjustThinkingLevel:
         override.recovery?.adjustThinkingLevel ?? base.recovery.adjustThinkingLevel,

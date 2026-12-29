@@ -513,6 +513,70 @@ describe("Adaptive fallback, thinking step-down, and compaction", () => {
     expect(harness.session.thinkingLevel).toBe("high");
   });
 
+  it.each([
+    { change: "none", expected: "high" },
+    { change: "global default", expected: "off" },
+    { change: "new model default", expected: "low" },
+    { change: "removed model default", expected: "off" },
+    { change: "level selected on return", expected: "medium" },
+    { change: "off reselected on return", expected: "off" },
+  ])(
+    "uses $expected on the next request after non-reasoning fallback: $change",
+    async ({ change, expected }) => {
+      const settingsManager = SettingsManager.inMemory();
+      if (change === "global default") settingsManager.setDefaultThinkingLevel("off");
+      if (change === "removed model default") {
+        settingsManager.setModelThinkingLevel(primary.provider, primary.id, "low");
+      }
+      harness = await createPiSessionHarness({
+        settingsManager,
+        models: [primary, { ...backup, reasoning: false }],
+        extensionFactories: [
+          (pi) => {
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: {
+                recovery: { delayMs: 0, strategies: ["model-fallback"] },
+                fallback: {
+                  enabled: true,
+                  mode: "once",
+                  provider: backup.provider,
+                  modelId: backup.id,
+                },
+              },
+            });
+            pi.on("model_select", ({ model, previousModel }) => {
+              if (model.id === backup.id) {
+                if (change === "new model default") {
+                  settingsManager.setModelThinkingLevel(primary.provider, primary.id, "low");
+                } else if (change === "removed model default") {
+                  settingsManager.removeModelThinkingLevel(primary.provider, primary.id);
+                }
+              } else if (previousModel?.id === backup.id) {
+                if (change === "level selected on return") pi.setThinkingLevel("medium");
+                if (change === "off reselected on return") {
+                  pi.setThinkingLevel("low");
+                  pi.setThinkingLevel("off");
+                }
+              }
+            });
+          },
+        ],
+        scriptedTurns: ({ callNumber }) =>
+          callNumber === 1 ? { kind: "semantic-loop" } : { kind: "text", text: "Done." },
+      });
+      harness.session.setThinkingLevel("high");
+      await harness.session.prompt("Recover once");
+      await harness.waitForSettledIdle();
+      await harness.session.prompt("Next task");
+      await harness.waitForSettledIdle();
+      expect(harness.providerRequests.map((r) => [r.modelId, r.reasoning ?? "off"])).toEqual([
+        [primary.id, "high"],
+        [backup.id, "off"],
+        [primary.id, expected],
+      ]);
+    },
+  );
+
   function rewindModelChange(manager: SessionManager) {
     const parentId = manager.getLeafEntry()?.parentId;
     if (parentId == null) throw new Error("Expected a model change with a parent");

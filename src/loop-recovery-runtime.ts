@@ -164,7 +164,12 @@ export function registerLoopRecoveryExtension(
   let sessionOverrides: PartialLoopRecoveryConfig = options.configOverrides ?? {};
 
   let activeFallback:
-    | { mode: FallbackMode; originalModel: Model<Api> | undefined; target: FallbackTarget }
+    | {
+        mode: FallbackMode;
+        originalModel: Model<Api> | undefined;
+        target: FallbackTarget;
+        clampedLevel: ThinkingLevel | undefined;
+      }
     | undefined;
   let originalThinkingLevel: ThinkingLevel | undefined;
   let thinkingSteppedDown = false;
@@ -371,9 +376,17 @@ export function registerLoopRecoveryExtension(
     }
   };
 
+  const inheritsThinkingLevel = (model: Model<Api>): boolean => {
+    const settings = pi.getSettings();
+    return (
+      settings.defaultThinkingLevel === undefined &&
+      settings.modelThinkingLevels?.[`${model.provider}/${model.id}`] === undefined
+    );
+  };
+
   const restoreOriginalModel = async (ctx: ExtensionContext): Promise<void> => {
     if (!activeFallback) return;
-    const { originalModel: restoreTarget, target } = activeFallback;
+    const { originalModel: restoreTarget, target, clampedLevel } = activeFallback;
     if (
       !restoreTarget ||
       ctx.model?.provider !== target.provider ||
@@ -384,9 +397,25 @@ export function registerLoopRecoveryExtension(
     }
 
     try {
+      const beforeRestore = ctx.sessionManager.getLeafId();
+      const generation = activeGeneration;
+      const restoreLevel = clampedLevel !== undefined && inheritsThinkingLevel(restoreTarget);
       const restored = await pi.setModel(restoreTarget);
+      if (generation !== activeGeneration) return;
       if (restored) {
         activeFallback = undefined;
+        if (!restoreLevel) return;
+        const leaf = ctx.sessionManager.getLeafEntry();
+        if (
+          leaf?.type === "model_change" &&
+          leaf.parentId === beforeRestore &&
+          ctx.model?.provider === restoreTarget.provider &&
+          ctx.model.id === restoreTarget.id &&
+          pi.getThinkingLevel() === "off" &&
+          inheritsThinkingLevel(restoreTarget)
+        ) {
+          pi.setThinkingLevel(clampedLevel);
+        }
       } else {
         notify(
           ctx,
@@ -678,6 +707,13 @@ export function registerLoopRecoveryExtension(
         );
         if (targetModel !== undefined) {
           const originalModel = targetCtx.model;
+          const clampedLevel =
+            targetModel.reasoning === false &&
+            previousThinkingLevel !== "off" &&
+            originalModel &&
+            inheritsThinkingLevel(originalModel)
+              ? previousThinkingLevel
+              : undefined;
           try {
             const switched = await pi.setModel(targetModel);
             if (switched) {
@@ -686,6 +722,7 @@ export function registerLoopRecoveryExtension(
                 mode: cfg.fallback.mode,
                 originalModel,
                 target: waiting.fallbackTarget,
+                clampedLevel,
               };
               fallbackUsed = true;
             }

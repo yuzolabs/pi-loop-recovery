@@ -25,6 +25,7 @@ import {
   createRecoveryAttemptId,
   type DetectedLoopEvent,
   type EffectiveRecoveryConfig,
+  type FallbackMode,
   type FallbackTarget,
   type LoopRecoveryStateEntryData,
   type ModelDescriptor,
@@ -148,7 +149,7 @@ export function registerLoopRecoveryExtension(
   let activeUiPromptCount = 0;
   let currentTurnHasStrongProgress = false;
   let enabledExplicit = false;
-  let fallbackUnavailableInTask = false;
+  let fallbackUnavailableInTask: false | "no-progress" | "switch-failed" = false;
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeTerminalInput: (() => void) | undefined;
   let latestContext: ExtensionContext | undefined;
@@ -162,8 +163,9 @@ export function registerLoopRecoveryExtension(
   };
   let sessionOverrides: PartialLoopRecoveryConfig = options.configOverrides ?? {};
 
-  let originalModel: Model<Api> | undefined;
-  let fallbackActive = false;
+  let activeFallback:
+    | { mode: FallbackMode; originalModel: Model<Api> | undefined; target: FallbackTarget }
+    | undefined;
   let originalThinkingLevel: ThinkingLevel | undefined;
   let thinkingSteppedDown = false;
 
@@ -369,55 +371,36 @@ export function registerLoopRecoveryExtension(
     }
   };
 
-  const restoreModelAndThinkingIfNeeded = async (
-    ctx: ExtensionContext,
-    eventAborted: boolean,
-  ): Promise<void> => {
-    const cfg = getEffectiveConfig(ctx);
-    if (fallbackActive && originalModel !== undefined) {
-      const mode = cfg.fallback.mode;
-      const shouldRestore =
-        mode === "once"
-          ? true
-          : mode === "until-progress"
-            ? currentTurnHasStrongProgress
-            : mode === "until-complete"
-              ? !eventAborted && inFlightToolCalls.size === 0
-              : false;
-      if (shouldRestore) {
-        const restoreTarget = originalModel;
-        try {
-          const restored = await pi.setModel(restoreTarget);
-          if (restored) {
-            fallbackActive = false;
-            originalModel = undefined;
-          } else {
-            notify(
-              ctx,
-              `loop-recovery: failed to restore original model ${restoreTarget.provider}/${restoreTarget.id}`,
-              "warning",
-            );
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          notify(
-            ctx,
-            `loop-recovery: error restoring original model ${restoreTarget.provider}/${restoreTarget.id}: ${message}`,
-            "warning",
-          );
-        }
-      }
+  const restoreOriginalModel = async (ctx: ExtensionContext): Promise<void> => {
+    if (!activeFallback) return;
+    const { originalModel: restoreTarget, target } = activeFallback;
+    if (
+      !restoreTarget ||
+      ctx.model?.provider !== target.provider ||
+      ctx.model.id !== target.modelId
+    ) {
+      activeFallback = undefined;
+      return;
     }
 
-    if (
-      thinkingSteppedDown &&
-      originalThinkingLevel !== undefined &&
-      currentTurnHasStrongProgress
-    ) {
-      const restoreLevel = originalThinkingLevel;
-      thinkingSteppedDown = false;
-      originalThinkingLevel = undefined;
-      pi.setThinkingLevel(restoreLevel);
+    try {
+      const restored = await pi.setModel(restoreTarget);
+      if (restored) {
+        activeFallback = undefined;
+      } else {
+        notify(
+          ctx,
+          `loop-recovery: failed to restore original model ${restoreTarget.provider}/${restoreTarget.id}`,
+          "warning",
+        );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      notify(
+        ctx,
+        `loop-recovery: error restoring original model ${restoreTarget.provider}/${restoreTarget.id}: ${message}`,
+        "warning",
+      );
     }
   };
 
@@ -664,7 +647,6 @@ export function registerLoopRecoveryExtension(
     const cfg = initialCheck.cfg;
 
     let fallbackUsed = false;
-    let previousModelBeforeSwitch: Model<Api> | undefined;
     if (waiting.fallbackTarget !== undefined) {
       if (isModelAllowedByScope(targetCtx, waiting.fallbackTarget)) {
         const targetModel = targetCtx.modelRegistry.find(
@@ -672,20 +654,19 @@ export function registerLoopRecoveryExtension(
           waiting.fallbackTarget.modelId,
         );
         if (targetModel !== undefined) {
-          previousModelBeforeSwitch = targetCtx.model;
-          originalModel = previousModelBeforeSwitch;
+          const originalModel = targetCtx.model;
           try {
             const switched = await pi.setModel(targetModel);
             if (switched) {
-              fallbackActive = true;
+              if (activeGeneration !== waiting.generation) return;
+              activeFallback = {
+                mode: cfg.fallback.mode,
+                originalModel,
+                target: waiting.fallbackTarget,
+              };
               fallbackUsed = true;
-            } else {
-              originalModel = undefined;
-              fallbackUnavailableInTask = true;
             }
           } catch (error) {
-            originalModel = undefined;
-            fallbackUnavailableInTask = true;
             const message = error instanceof Error ? error.message : String(error);
             notify(
               targetCtx,
@@ -694,7 +675,6 @@ export function registerLoopRecoveryExtension(
             );
           }
         } else {
-          fallbackUnavailableInTask = true;
           notify(
             targetCtx,
             `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} not found`,
@@ -702,7 +682,6 @@ export function registerLoopRecoveryExtension(
           );
         }
       } else {
-        fallbackUnavailableInTask = true;
         notify(
           targetCtx,
           `loop-recovery: fallback model ${waiting.fallbackTarget.provider}/${waiting.fallbackTarget.modelId} is outside scoped models`,
@@ -710,17 +689,10 @@ export function registerLoopRecoveryExtension(
         );
       }
 
+      if (!fallbackUsed) fallbackUnavailableInTask = "switch-failed";
       const postSwitchCheck = canStillExecuteRecovery(targetCtx, waiting, fallbackUsed);
       if (!postSwitchCheck.ok) {
-        if (fallbackUsed && previousModelBeforeSwitch !== undefined) {
-          fallbackActive = false;
-          originalModel = undefined;
-          try {
-            await pi.setModel(previousModelBeforeSwitch);
-          } catch {
-            void 0;
-          }
-        }
+        if (fallbackUsed) await restoreOriginalModel(targetCtx);
         if (postSwitchCheck.outcome !== undefined) {
           cancelPendingRecovery(targetCtx, postSwitchCheck.outcome, false);
         }
@@ -814,8 +786,7 @@ export function registerLoopRecoveryExtension(
     userCancelled = false;
     activeUiPromptCount = 0;
     currentTurnHasStrongProgress = false;
-    originalModel = undefined;
-    fallbackActive = false;
+    activeFallback = undefined;
     fallbackUnavailableInTask = false;
     originalThinkingLevel = undefined;
     thinkingSteppedDown = false;
@@ -854,8 +825,13 @@ export function registerLoopRecoveryExtension(
     cancelPendingRecovery(ctx, "skipped-session-changed", false);
   });
 
+  pi.on("model_select", () => {
+    activeFallback = undefined;
+  });
+
   pi.on("session_tree", (_event, ctx) => {
     latestContext = ctx;
+    activeFallback = undefined;
     detector.resetTask();
     pendingResumedRecord = null;
     activeAttemptId = null;
@@ -1171,6 +1147,18 @@ export function registerLoopRecoveryExtension(
     return { messages: result.messages };
   });
 
+  pi.on("turn_end", async (_event, ctx) => {
+    const mode = activeFallback?.mode;
+    if (currentTurnHasStrongProgress && fallbackUnavailableInTask === "no-progress") {
+      fallbackUnavailableInTask = false;
+    } else if (mode === "once" && !currentTurnHasStrongProgress) {
+      fallbackUnavailableInTask = "no-progress";
+    }
+    if (mode === "once" || (mode === "until-progress" && currentTurnHasStrongProgress)) {
+      await restoreOriginalModel(ctx);
+    }
+  });
+
   pi.on("agent_settled", async (event, ctx) => {
     latestContext = ctx;
 
@@ -1181,7 +1169,23 @@ export function registerLoopRecoveryExtension(
     if (hasUncertainSideEffects) persistState(ctx);
 
     if (machineState.kind !== "detected") {
-      await restoreModelAndThinkingIfNeeded(ctx, event.aborted);
+      if (
+        activeFallback?.mode === "until-complete" &&
+        !event.aborted &&
+        inFlightToolCalls.size === 0
+      ) {
+        await restoreOriginalModel(ctx);
+      }
+      if (
+        thinkingSteppedDown &&
+        originalThinkingLevel !== undefined &&
+        currentTurnHasStrongProgress
+      ) {
+        const restoreLevel = originalThinkingLevel;
+        thinkingSteppedDown = false;
+        originalThinkingLevel = undefined;
+        pi.setThinkingLevel(restoreLevel);
+      }
       if (machineState.kind === "recovering" || machineState.kind === "monitoring") {
         machineState = { kind: "idle" };
         activeAttemptId = null;
@@ -1242,7 +1246,7 @@ export function registerLoopRecoveryExtension(
       activeModel: toModelDescriptor(ctx.model),
       currentThinkingLevel: ctx.thinkingLevel,
       hasUncertainSideEffects,
-      fallbackAlreadyActive: fallbackActive || fallbackUnavailableInTask,
+      fallbackAlreadyActive: activeFallback !== undefined || fallbackUnavailableInTask !== false,
       nowMs: nowMs(),
       loopKind: detection.kind,
       loopToolName: detection.toolName ?? undefined,

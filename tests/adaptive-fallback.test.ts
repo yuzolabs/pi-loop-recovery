@@ -166,6 +166,146 @@ function createMockRuntime(options: {
 }
 
 describe("Adaptive fallback, thinking step-down, and compaction", () => {
+  const primary = DEFAULT_MOCK_MODEL;
+  const backup = FALLBACK_MOCK_MODEL;
+
+  it.each<{
+    scenario: string;
+    mode: FallbackMode;
+    recoverySteps: ("read" | "edit" | "loop")[];
+    sourceOnly?: boolean;
+    expectedModels: (typeof primary)[];
+  }>([
+    {
+      scenario: "restores once after a tool response",
+      mode: "once",
+      recoverySteps: ["read"],
+      expectedModels: [primary, backup, primary, primary],
+    },
+    {
+      scenario: "restores once after an aborted fallback without exceeding the retry limit",
+      mode: "once",
+      recoverySteps: ["loop"],
+      expectedModels: [primary, backup, primary],
+    },
+    {
+      scenario: "allows another once fallback after the original model makes strong progress",
+      mode: "once",
+      recoverySteps: ["read", "edit", "loop"],
+      expectedModels: [primary, backup, primary, primary, backup, primary],
+    },
+    {
+      scenario: "keeps until-progress after a read but restores it after an edit",
+      mode: "until-progress",
+      recoverySteps: ["read", "edit"],
+      expectedModels: [primary, backup, backup, primary, primary],
+    },
+    {
+      scenario: "uses the source model's once mode rather than the fallback model's mode",
+      mode: "once",
+      recoverySteps: ["read"],
+      sourceOnly: true,
+      expectedModels: [primary, backup, primary, primary],
+    },
+  ])("$scenario", async ({ mode, recoverySteps, sourceOnly, expectedModels }) => {
+    const fallback = {
+      enabled: true,
+      mode,
+      provider: backup.provider,
+      modelId: backup.id,
+    };
+    harness = await createPiSessionHarness({
+      models: [primary, backup],
+      customTools: [createReadTool(), createEditTool()],
+      extensionFactories: [
+        (pi) =>
+          registerLoopRecoveryExtension(pi, {
+            configOverrides: {
+              recovery: {
+                delayMs: 0,
+                maxConsecutiveAttempts: 1,
+                strategies: ["model-fallback"],
+              },
+              ...(sourceOnly
+                ? {
+                    models: {
+                      [primary.id]: { fallback },
+                      [backup.id]: { fallback: { mode: "permanent" } },
+                    },
+                  }
+                : { fallback }),
+            },
+          }),
+      ],
+      scriptedTurns: ({ callNumber }) => {
+        const step = recoverySteps[callNumber - 2];
+        if (callNumber === 1 || step === "loop") return { kind: "semantic-loop" };
+        if (step === undefined) return { kind: "text", text: "Done." };
+        return {
+          kind: "tool-call",
+          toolName: step,
+          args: { path: "src/info.ts" },
+          toolCallId: `${step}-${callNumber}`,
+        };
+      },
+    });
+
+    await harness.session.prompt("First task");
+    await harness.waitForSettledIdle();
+    await harness.session.prompt("Follow-up task");
+    await harness.waitForSettledIdle();
+
+    expect(
+      harness.providerRequests.map(({ provider, modelId }) => ({ provider, modelId })),
+    ).toEqual(expectedModels.map(({ provider, id }) => ({ provider, modelId: id })));
+  });
+
+  it.each(["model_select", "tool_execution_end"] as const)(
+    "respects another extension's model choice at %s during a temporary fallback",
+    async (stage) => {
+      const preferred = { ...primary, id: "preferred" };
+      harness = await createPiSessionHarness({
+        models: [primary, backup, preferred],
+        customTools: [createReadTool()],
+        extensionFactories: [
+          (pi) => {
+            registerLoopRecoveryExtension(pi, {
+              configOverrides: {
+                recovery: { delayMs: 0, strategies: ["model-fallback"] },
+                fallback: {
+                  enabled: true,
+                  mode: "once",
+                  provider: backup.provider,
+                  modelId: backup.id,
+                },
+              },
+            });
+            const chooseModel = async (_event: unknown, ctx: ExtensionContext) => {
+              if (ctx.model?.id !== backup.id) return;
+              const model = ctx.modelRegistry.find(preferred.provider, preferred.id);
+              if (model) await pi.setModel(model);
+            };
+            if (stage === "model_select") pi.on("model_select", chooseModel);
+            else pi.on("tool_execution_end", chooseModel);
+          },
+        ],
+        scriptedTurns: ({ callNumber, model }) => {
+          if (callNumber === 1) return { kind: "semantic-loop" };
+          if (model.id === backup.id && callNumber === 2) {
+            return { kind: "tool-call", toolName: "read", args: { path: "src/info.ts" } };
+          }
+          return { kind: "text", text: "Done." };
+        },
+      });
+      await harness.session.prompt("Use the selected model");
+      await harness.waitForSettledIdle();
+      expect(harness.session.model?.id).toBe(preferred.id);
+      expect(harness.providerRequests.map((request) => request.modelId)).toEqual(
+        stage === "model_select" ? [primary.id] : [primary.id, backup.id, preferred.id],
+      );
+    },
+  );
+
   it.each<{
     mode: FallbackMode;
     expectedModels: string[];

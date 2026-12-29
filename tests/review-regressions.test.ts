@@ -88,7 +88,12 @@ function createRuntimeRig(options?: {
   let terminalListener: ((data: string) => unknown) | undefined;
   let idle = true;
   let activeBranch = entries;
-  const setModel = vi.fn(options?.setModelImpl ?? (async () => true));
+  let model = PRIMARY_MODEL;
+  const setModel = vi.fn(async (next: typeof PRIMARY_MODEL) => {
+    const switched = options?.setModelImpl ? await options.setModelImpl(next) : true;
+    if (switched) model = next;
+    return switched;
+  });
   const sendMessage = vi.fn();
   const compact = vi.fn(
     options?.compactImpl ??
@@ -130,7 +135,9 @@ function createRuntimeRig(options?: {
     cwd: process.cwd(),
     mode: options?.mode ?? "rpc",
     hasUI: true,
-    model: PRIMARY_MODEL,
+    get model() {
+      return model;
+    },
     thinkingLevel: "high",
     scopedModels: options?.scopedModels ?? [],
     isProjectTrusted: () => false,

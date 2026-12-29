@@ -268,22 +268,33 @@ function measureContextHookAverageMs(): number {
   return (performance.now() - start) / CONTEXT_BENCHMARK_ITERATIONS;
 }
 
-function resolveTargetPath(argv: readonly string[]): string {
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === undefined) continue;
-    if (arg === "--path") {
-      const next = argv[index + 1];
-      if (next !== undefined) return next;
-    } else if (!arg.startsWith("-")) {
-      return arg;
-    }
+function resolveTargetPath(argv: readonly string[]): string | null {
+  if (argv.length === 0) return path.join(os.homedir(), ".pi", "agent", "sessions");
+
+  const [arg, value] = argv;
+  if (argv.length === 2 && arg === "--path" && value && !value.startsWith("--")) {
+    return value;
   }
-  return path.join(os.homedir(), ".pi", "agent", "sessions");
+  if (argv.length !== 1 || !arg) return null;
+  if (arg.startsWith("--path=")) return arg.slice("--path=".length) || null;
+  return arg.startsWith("-") ? null : arg;
 }
 
 function main(): void {
-  const targetPath = resolveTargetPath(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && argv[0] === "--help") {
+    process.stdout.write(
+      "Usage: bun run eval:sessions [<path> | --path <path> | --path=<path> | --help]\n",
+    );
+    return;
+  }
+
+  const targetPath = resolveTargetPath(argv);
+  if (targetPath === null) {
+    process.stderr.write("Invalid session evaluation arguments.\n");
+    process.exitCode = 1;
+    return;
+  }
   if (!existsSync(targetPath)) {
     process.stderr.write("Session corpus path does not exist.\n");
     process.exitCode = 1;

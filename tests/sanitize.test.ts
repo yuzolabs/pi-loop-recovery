@@ -97,6 +97,33 @@ describe("sanitizeLoopContextMessages", () => {
     ]);
   });
 
+  it.each([9, 0, undefined])(
+    "does not trim unrelated blocks when output target %s cannot identify a text block",
+    (index) => {
+      const assistant = makeAssistant({
+        content: [
+          { type: "thinking", thinking: "Original plan" },
+          { type: "text", text: "Normal response" },
+          { type: "text", text: "Another response" },
+        ],
+        stopReason: "aborted",
+        timestamp: 10,
+      });
+      const result = sanitizeLoopContextMessages({
+        messages: [assistant],
+        exclusionState: {
+          excludedAssistantTimestamps: [10],
+          excludedRecoveryAttemptIds: [],
+          outputPrefixLengths: { "10": 2 },
+          targetContentIndices: index === undefined ? {} : { "10": index },
+        },
+        config: DEFAULT_LOOP_RECOVERY_CONFIG,
+        activeAttemptId: null,
+      });
+      expect(result.messages).toEqual([assistant]);
+    },
+  );
+
   it("preserves clean text prefix via outputPrefixLengths and strips truncation marker", () => {
     const assistant = makeAssistant({
       content: [

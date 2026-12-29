@@ -54,12 +54,10 @@ function sanitizeAssistantMessage(
   }
 
   const prefixLength = isExcludedInterruption ? cleanOutputPrefixLength : undefined;
-  const targetBlock =
-    targetContentIndex !== undefined && Number.isInteger(targetContentIndex)
-      ? message.content[targetContentIndex]
-      : undefined;
-  const hasTarget =
-    targetBlock !== undefined && (prefixLength === undefined || targetBlock.type === "text");
+  const singleLegacyOutput =
+    prefixLength !== undefined &&
+    targetContentIndex === undefined &&
+    message.content.filter((block) => block.type === "text").length === 1;
 
   let lastCompletedToolIndex = -1;
   for (let i = 0; i < message.content.length; i += 1) {
@@ -82,7 +80,10 @@ function sanitizeAssistantMessage(
       const shouldDropThinking =
         hasThinkingMarker ||
         (isExcludedInterruption &&
-          (hasTarget ? i === targetContentIndex : i > lastCompletedToolIndex));
+          prefixLength === undefined &&
+          (targetContentIndex === undefined
+            ? i > lastCompletedToolIndex
+            : i === targetContentIndex));
       if (shouldDropThinking) {
         modified = true;
         continue;
@@ -94,7 +95,7 @@ function sanitizeAssistantMessage(
     if (block.type === "text") {
       const markerIdx = findTerminalMarker(block.text);
       const prefixEnd =
-        !hasTarget || i === targetContentIndex
+        singleLegacyOutput || i === targetContentIndex
           ? (prefixLength ?? block.text.length)
           : block.text.length;
       const cleanEnd = Math.min(prefixEnd, markerIdx === -1 ? block.text.length : markerIdx);

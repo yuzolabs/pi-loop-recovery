@@ -46,6 +46,7 @@ import {
   resetTaskRetryBudget,
 } from "./recovery-progress-tracker.ts";
 import {
+  applyHistoryProgressUpdate,
   formatCircuitBreakerNotice,
   formatDoctorReport,
   formatHistoryReport,
@@ -431,7 +432,6 @@ export function registerLoopRecoveryExtension(
     lastCompletedAction = null;
 
     let restoredState: LoopRecoveryStateEntryData | null = null;
-    const progressUpdates: HistoryProgressUpdate[] = [];
     for (const entry of ctx.sessionManager.getBranch()) {
       if (
         entry.type === "message" &&
@@ -455,21 +455,7 @@ export function registerLoopRecoveryExtension(
       } else if (entry.customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE) {
         const parsed = parsePersistedHistoryProgressUpdate(entry.data);
         if (parsed !== null) {
-          progressUpdates.push(parsed);
-        }
-      }
-    }
-    for (const update of progressUpdates) {
-      for (let i = historyRecords.length - 1; i >= 0; i -= 1) {
-        const record = historyRecords[i];
-        if (
-          record !== undefined &&
-          record.timestamp === update.recordTimestamp &&
-          record.sessionId === update.sessionId &&
-          record.attemptNumber === update.attemptNumber
-        ) {
-          record.progressed = update.progressed;
-          break;
+          applyHistoryProgressUpdate(historyRecords, parsed);
         }
       }
     }

@@ -714,6 +714,52 @@ describe("Security and correctness regression coverage", () => {
     expect(historyMessage).toContain("progressed=true");
   });
 
+  it("reports progress for the latest matching resumed record at the time of each update", async () => {
+    const rig = createRuntimeRig();
+    const sessionId = rig.mockCtx.sessionManager.getSessionId();
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const record = (summary: string, attemptNumber: number, outcome = "resumed") =>
+      rig.mockPi.appendEntry(LOOP_RECOVERY_HISTORY_ENTRY_TYPE, {
+        timestamp,
+        sessionId,
+        attemptNumber,
+        summary,
+        outcome,
+        loopEvent: "output_repeat",
+        strategy: "clean-resume",
+      });
+    const progress = (progressed: boolean, attemptNumber: number) =>
+      rig.mockPi.appendEntry(LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE, {
+        recordTimestamp: timestamp,
+        sessionId,
+        attemptNumber,
+        progressed,
+      });
+
+    progress(true, 2);
+    record("future", 2);
+    record("first", 1);
+    progress(true, 1);
+    record("second", 1);
+    record("blocked", 1, "blocked-in-place");
+    progress(false, 1);
+    record("third", 1);
+    progress(false, 1);
+    progress(true, 1);
+
+    await rig.emit("session_start");
+    await rig.runCommand("history");
+    const report = rig.notifications.at(-1)?.message ?? "";
+    expect(report).toMatch(/\(future\).*progressed=unknown/);
+    expect(report).toMatch(/\(first\).*progressed=true/);
+    expect(report).toMatch(/\(second\).*progressed=false/);
+    expect(report).toMatch(/\(blocked\).*progressed=unknown/);
+    expect(report).toMatch(/\(third\).*progressed=true/);
+
+    await rig.runCommand("status");
+    expect(rig.notifications.at(-1)?.message).toContain("Recovery progress: 2/3 (67%), unknown 1");
+  });
+
   it("does not mark a failed resumed turn as progressed after an error and a new user prompt", async () => {
     const rig = createRuntimeRig({
       configOverrides: { recovery: { delayMs: 0 } },

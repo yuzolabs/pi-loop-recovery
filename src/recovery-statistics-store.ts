@@ -202,6 +202,20 @@ export function parsePersistedHistoryProgressUpdate(raw: unknown): HistoryProgre
   return { recordTimestamp, sessionId, attemptNumber, progressed };
 }
 
+export function applyHistoryProgressUpdate(
+  records: readonly RecoveryHistoryRecord[],
+  update: HistoryProgressUpdate,
+): void {
+  const record = records.findLast(
+    (candidate) =>
+      candidate.outcome === "resumed" &&
+      candidate.timestamp === update.recordTimestamp &&
+      candidate.sessionId === update.sessionId &&
+      candidate.attemptNumber === update.attemptNumber,
+  );
+  if (record !== undefined) record.progressed = update.progressed;
+}
+
 export function parsePersistedHistoryRecord(raw: unknown): RecoveryHistoryRecord | null {
   if (!isPlainRecord(raw)) return null;
   const timestamp = raw["timestamp"];

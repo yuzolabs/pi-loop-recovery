@@ -20,6 +20,7 @@ import {
 import { DEFAULT_LOOP_RECOVERY_CONFIG } from "../src/loop-recovery-config.ts";
 import { createEmptyExclusionState, type RecoveryHistoryRecord } from "../src/recovery-domain.ts";
 import {
+  applyHistoryProgressUpdate,
   LOOP_RECOVERY_HISTORY_ENTRY_TYPE,
   LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE,
   parsePersistedHistoryProgressUpdate,
@@ -349,12 +350,6 @@ function main(): void {
     }
     sessionFiles += 1;
     const historyRecords: RecoveryHistoryRecord[] = [];
-    const progressUpdates: Array<{
-      recordTimestamp: string;
-      sessionId: string;
-      attemptNumber: number;
-      progressed: boolean;
-    }> = [];
 
     for (const line of content.split("\n")) {
       const entry = parseJsonLine(line);
@@ -368,7 +363,7 @@ function main(): void {
           if (parsed !== null) historyRecords.push(parsed);
         } else if (customType === LOOP_RECOVERY_HISTORY_PROGRESS_ENTRY_TYPE) {
           const parsed = parsePersistedHistoryProgressUpdate(entry["data"]);
-          if (parsed !== null) progressUpdates.push(parsed);
+          if (parsed !== null) applyHistoryProgressUpdate(historyRecords, parsed);
         }
         continue;
       }
@@ -448,21 +443,6 @@ function main(): void {
         if (messageHasThinking) {
           normalThinkingResponses += 1;
           if (messageThinkingHit) normalThinkingHitResponses += 1;
-        }
-      }
-    }
-
-    for (const update of progressUpdates) {
-      for (let index = historyRecords.length - 1; index >= 0; index -= 1) {
-        const record = historyRecords[index];
-        if (
-          record !== undefined &&
-          record.timestamp === update.recordTimestamp &&
-          record.sessionId === update.sessionId &&
-          record.attemptNumber === update.attemptNumber
-        ) {
-          record.progressed = update.progressed;
-          break;
         }
       }
     }
